@@ -1,4 +1,4 @@
-"""Main desktop window and full 3-stage pipeline UI wiring for Moroccan Dance AI."""
+"""Main Moroccan Dark Studio FluentWindow and 3-stage pipeline UI for Moroccan Dance AI."""
 
 from __future__ import annotations
 
@@ -8,14 +8,10 @@ import math
 from pathlib import Path
 from typing import Any, NamedTuple, Sequence
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -23,21 +19,38 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
-    QProgressBar,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
-    QSlider,
-    QSpinBox,
     QSplitter,
-    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CheckBox,
+    ComboBox,
+    DoubleSpinBox,
+    FluentIcon,
+    FluentWindow,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    NavigationItemPosition,
+    PlainTextEdit,
+    PrimaryPushButton,
+    ProgressBar,
+    PushButton,
+    Slider,
+    SmoothScrollArea,
+    SpinBox,
+    TableWidget,
+    TogglePushButton,
+    TransparentPushButton,
+    TransparentToolButton,
 )
 
 from core import (
@@ -50,8 +63,6 @@ from core import (
     normalize_class_key,
     save_label_mapping,
 )
-
-PROCEDURAL_DEMO_CLASSES: tuple[str, ...] = ("ahidous", "gnawa", "reggada")
 from core.blender_retarget import (
     BlenderLaunchConfig,
     find_blender_executable,
@@ -73,12 +84,14 @@ from core.tracker_extractor import (
     TrackingMode,
 )
 from ui.theme import (
-    CardWidget,
     Palette,
     StatusBadge,
+    StudioSimpleCard,
     create_badge,
     create_card,
+    create_khatam_icon,
     create_section_header,
+    paint_khatam_star,
     repolish,
 )
 from ui.viewer_3d import CAMERA_PRESETS, CharacterViewer3D, DEFAULT_SMOOTHING_PERCENT
@@ -95,6 +108,9 @@ from ui.workers import (
     sanitize_finite_landmarks,
 )
 
+from PySide6.QtGui import QIcon
+
+PROCEDURAL_DEMO_CLASSES: tuple[str, ...] = ("ahidous", "gnawa", "reggada")
 VIDEO_EXTENSIONS = frozenset({".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"})
 PIPELINE_STAGES: tuple[str, ...] = (
     "1. Video",
@@ -105,40 +121,25 @@ PIPELINE_STAGES: tuple[str, ...] = (
 
 
 class NavSection(NamedTuple):
-    """Metadata describing a sidebar navigation page."""
+    """Metadata describing a Fluent navigation page."""
 
     nav_label: str
-    subtitle: str
+    object_name: str
 
 
 NAV_SECTIONS: tuple[NavSection, ...] = (
-    NavSection(
-        nav_label="Home / Studio",
-        subtitle="Home / Studio — Dual 2D Pose Preview, Dance Recognition & Live 3D Replay",
-    ),
-    NavSection(
-        nav_label="Dance Analysis",
-        subtitle="Dance Analysis — Pose Normalization, LSTM Training & Confusion Matrix",
-    ),
-    NavSection(
-        nav_label="3D Model",
-        subtitle="3D Model — 13-Joint Rig, BVH Export, Blender 5.3.0 & Unity 6.6 Pipeline",
-    ),
-    NavSection(
-        nav_label="Dataset",
-        subtitle="Dataset — Raw Moroccan Dance Videos, Tracking & 3D Landmark Extraction",
-    ),
-    NavSection(
-        nav_label="Settings",
-        subtitle="Settings — Model Checkpoints, Blender 5.3.0 & Target Character Configuration",
-    ),
+    NavSection(nav_label="Home / Studio", object_name="StudioPage"),
+    NavSection(nav_label="Dance Analysis", object_name="DanceAnalysisPage"),
+    NavSection(nav_label="3D Model", object_name="Model3DPage"),
+    NavSection(nav_label="Dataset", object_name="DatasetPage"),
+    NavSection(nav_label="Settings", object_name="SettingsPage"),
 )
 
 LOG_LEVEL_COLORS: dict[str, str] = {
-    "INFO": Palette.ACCENT,
+    "INFO": Palette.TEXT_SECONDARY,
     "SUCCESS": Palette.SUCCESS,
-    "WARN": Palette.WARNING,
-    "WARNING": Palette.WARNING,
+    "WARN": Palette.BRASS,
+    "WARNING": Palette.BRASS,
     "ERROR": Palette.ERROR,
 }
 
@@ -148,7 +149,7 @@ def detect_compute_device() -> tuple[str, str]:
     try:
         import torch  # type: ignore[import-not-found]
     except Exception:
-        return ("CPU Mode", "warning")
+        return ("CPU Mode", "neutral")
 
     try:
         if torch.cuda.is_available():
@@ -156,24 +157,24 @@ def detect_compute_device() -> tuple[str, str]:
             return (f"CUDA: {gpu_name}", "success")
     except Exception:
         pass
-    return ("CPU Mode", "warning")
+    return ("CPU Mode", "neutral")
 
 
 def detect_model_status(models_dir: Path, preferred_ckpt: Path | None = None) -> tuple[str, str]:
     """Check whether a trained LSTM checkpoint exists under models/ or preferred path."""
     if preferred_ckpt is not None and preferred_ckpt.is_file():
-        return (f"LSTM Ready ({preferred_ckpt.name})", "success")
+        return (f"LSTM: {preferred_ckpt.name}", "success")
     if models_dir.is_dir():
         checkpoints = [*models_dir.glob("*.pt"), *models_dir.glob("*.pth")]
         if checkpoints:
-            return (f"LSTM Ready ({checkpoints[0].name})", "success")
-    return ("No Model", "warning")
+            return (f"LSTM: {checkpoints[0].name}", "success")
+    return ("No LSTM Model", "warning")
 
 
 def detect_pose_task_status(pose_task_path: Path) -> tuple[str, str]:
     """Check whether MediaPipe's pose_landmarker_heavy.task asset is present."""
     if pose_task_path.is_file():
-        return ("Pose Model Ready", "success")
+        return ("Pose Task Ready", "success")
     return ("Pose Task Missing", "neutral")
 
 
@@ -206,26 +207,38 @@ def _format_seconds(seconds: float) -> str:
     return f"{mins:02d}:{rem:04.1f}"
 
 
+def _body_label(text: str, parent: QWidget | None = None) -> BodyLabel:
+    """Create a primary-contrast Fluent BodyLabel (#F3EFEA)."""
+    lbl = BodyLabel(text, parent)
+    lbl.setTextColor(Palette.TEXT_PRIMARY, Palette.TEXT_PRIMARY)
+    return lbl
+
+
+def _muted_label(text: str, parent: QWidget | None = None) -> CaptionLabel:
+    """Create a muted-contrast Fluent CaptionLabel (#9E958C)."""
+    lbl = CaptionLabel(text, parent)
+    lbl.setTextColor(Palette.TEXT_MUTED, Palette.TEXT_MUTED)
+    return lbl
+
+
 class PipelineStepper(QFrame):
-    """Top 4-stage visual workflow stepper: 1. Video -> 2. Detection -> 3. Recognition -> 4. 3D Animation."""
+    """Top 4-stage pipeline bar with runtime status badges."""
 
     stage_clicked = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("PipelineStepper")
-        self.setFixedHeight(46)
+        self.setFixedHeight(44)
         self._active_stage: int = 0
         self._pills: list[QPushButton] = []
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(22, 6, 22, 6)
-        layout.setSpacing(6)
+        layout.setContentsMargins(24, 4, 24, 4)
+        layout.setSpacing(8)
 
-        prefix = QLabel("PIPELINE", self)
-        prefix.setStyleSheet(
-            f"color: {Palette.TEXT_MUTED}; font-size: 10px; font-weight: 700; letter-spacing: 1px; margin-right: 6px;"
-        )
+        prefix = _muted_label("Pipeline", self)
+        prefix.setContentsMargins(0, 0, 4, 0)
         layout.addWidget(prefix)
 
         for idx, stage_label in enumerate(PIPELINE_STAGES):
@@ -237,18 +250,20 @@ class PipelineStepper(QFrame):
             self._pills.append(pill)
 
             if idx < len(PIPELINE_STAGES) - 1:
-                arrow = QLabel("→", self)
-                arrow.setObjectName("StepArrow")
-                layout.addWidget(arrow)
+                sep = _muted_label("/", self)
+                sep.setObjectName("StepArrow")
+                layout.addWidget(sep)
 
         layout.addStretch(1)
 
-        self.stage_hint = create_badge(
-            "Stage 1 of 4",
-            variant="accent",
-            parent=self,
-            show_dot=False,
-        )
+        self.device_badge: StatusBadge = create_badge("CPU Mode", variant="neutral", parent=self)
+        self.model_badge: StatusBadge = create_badge("No LSTM Model", variant="warning", parent=self)
+        self.pose_badge: StatusBadge = create_badge("Pose Task Missing", variant="neutral", parent=self)
+        self.stage_hint: StatusBadge = create_badge("Stage 1 of 4", variant="brass", parent=self)
+
+        layout.addWidget(self.device_badge)
+        layout.addWidget(self.model_badge)
+        layout.addWidget(self.pose_badge)
         layout.addWidget(self.stage_hint)
         self.set_active_stage(0)
 
@@ -257,7 +272,7 @@ class PipelineStepper(QFrame):
         self.stage_clicked.emit(stage_idx)
 
     def set_active_stage(self, stage_idx: int) -> None:
-        """Update visual completed/active/pending states across the 4 pipeline pills."""
+        """Update completed/active/pending states across the 4 pipeline steps."""
         clamped = max(0, min(stage_idx, len(self._pills) - 1))
         self._active_stage = clamped
 
@@ -273,8 +288,7 @@ class PipelineStepper(QFrame):
 
         self.stage_hint.set_status(
             f"Stage {clamped + 1} of {len(self._pills)}",
-            variant="success" if clamped == len(self._pills) - 1 else "accent",
-            show_dot=False,
+            variant="success" if clamped == len(self._pills) - 1 else "brass",
         )
 
 
@@ -293,29 +307,36 @@ class LogDrawer(QFrame):
 
         header = QFrame(self)
         header.setObjectName("LogHeader")
-        header.setFixedHeight(34)
+        header.setFixedHeight(36)
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(14, 4, 14, 4)
-        header_layout.setSpacing(10)
+        header_layout.setContentsMargins(20, 4, 20, 4)
+        header_layout.setSpacing(8)
 
-        self.toggle_btn = QPushButton("▼", header)
-        self.toggle_btn.setProperty("variant", "ghost")
-        self.toggle_btn.setFixedSize(28, 24)
+        self._icon_expanded = FluentIcon.CHEVRON_DOWN_MED.colored(
+            QColor(Palette.TEXT_PRIMARY),
+            QColor(Palette.TEXT_PRIMARY),
+        )
+        self._icon_collapsed = FluentIcon.CHEVRON_RIGHT.colored(
+            QColor(Palette.TEXT_PRIMARY),
+            QColor(Palette.TEXT_PRIMARY),
+        )
+        self.toggle_btn = TransparentToolButton(self._icon_expanded, header)
+        self.toggle_btn.setFixedSize(28, 28)
+        self.toggle_btn.setIconSize(QSize(12, 12))
         self.toggle_btn.setToolTip("Collapse or expand activity log drawer")
         self.toggle_btn.clicked.connect(self.toggle_expanded)
         header_layout.addWidget(self.toggle_btn)
 
-        header_title = QLabel("Activity & Worker Logs", header)
+        header_title = _body_label("Activity Logs", header)
         header_title.setObjectName("LogHeaderTitle")
         header_layout.addWidget(header_title)
 
-        self.count_badge = create_badge("0 entries", variant="neutral", parent=header, show_dot=False)
+        self.count_badge = create_badge("0 entries", variant="neutral", parent=header)
         header_layout.addWidget(self.count_badge)
         header_layout.addStretch(1)
 
-        self.clear_btn = QPushButton("Clear", header)
-        self.clear_btn.setProperty("variant", "ghost")
-        self.clear_btn.setFixedHeight(24)
+        self.clear_btn = TransparentPushButton("Clear", header)
+        self.clear_btn.setFixedHeight(26)
         self.clear_btn.clicked.connect(self.clear_logs)
         header_layout.addWidget(self.clear_btn)
 
@@ -323,14 +344,14 @@ class LogDrawer(QFrame):
 
         self.console_container = QWidget(self)
         console_layout = QVBoxLayout(self.console_container)
-        console_layout.setContentsMargins(14, 0, 14, 10)
+        console_layout.setContentsMargins(20, 0, 20, 12)
         console_layout.setSpacing(0)
 
-        self.console = QPlainTextEdit(self.console_container)
+        self.console = PlainTextEdit(self.console_container)
         self.console.setObjectName("LogConsole")
         self.console.setReadOnly(True)
-        self.console.setFixedHeight(135)
-        self.console.setPlaceholderText("Application events, worker progress, and pipeline diagnostics appear here...")
+        self.console.setFixedHeight(140)
+        self.console.setPlaceholderText("Pipeline events and worker diagnostics appear here")
         console_layout.addWidget(self.console)
 
         root_layout.addWidget(self.console_container)
@@ -341,14 +362,14 @@ class LogDrawer(QFrame):
     def set_expanded(self, expanded: bool) -> None:
         self._expanded = bool(expanded)
         self.console_container.setVisible(self._expanded)
-        self.toggle_btn.setText("▼" if self._expanded else "▲")
+        self.toggle_btn.setIcon(self._icon_expanded if self._expanded else self._icon_collapsed)
 
     def toggle_expanded(self) -> None:
         self.set_expanded(not self._expanded)
 
     def append_log(self, message: str, level: str = "INFO") -> None:
         normalized_level = level.upper().strip() or "INFO"
-        level_color = LOG_LEVEL_COLORS.get(normalized_level, Palette.ACCENT)
+        level_color = LOG_LEVEL_COLORS.get(normalized_level, Palette.TEXT_SECONDARY)
         timestamp = datetime.now().strftime("%H:%M:%S")
         safe_message = escape(message)
         html_line = (
@@ -359,16 +380,16 @@ class LogDrawer(QFrame):
         self.console.appendHtml(html_line)
         self._entry_count += 1
         noun = "entry" if self._entry_count == 1 else "entries"
-        self.count_badge.set_status(f"{self._entry_count} {noun}", variant="neutral", show_dot=False)
+        self.count_badge.set_status(f"{self._entry_count} {noun}", variant="neutral")
 
     def clear_logs(self) -> None:
         self.console.clear()
         self._entry_count = 0
-        self.count_badge.set_status("0 entries", variant="neutral", show_dot=False)
+        self.count_badge.set_status("0 entries", variant="neutral")
 
 
 class VideoPoseCanvas(QFrame):
-    """Aspect-preserved 2D video + MediaPipe skeleton preview canvas synchronized with 3D playback."""
+    """Aspect-preserved 2D video and MediaPipe skeleton preview synchronized with 3D playback."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -386,7 +407,7 @@ class VideoPoseCanvas(QFrame):
         self._landmarks_2d: list[list[tuple[float, float, float, float]] | None] = []
         self._landmarks_3d: Sequence[Sequence[Sequence[float]]] = []
         self._current_idx: int = 0
-        self._status_overlay: str = "Import a Moroccan dance video, Load CSV to 3D, or preview a Demo Dance"
+        self._status_overlay: str = "Import a video, load an extracted CSV, or preview a demo dance"
 
     def set_status_overlay(self, text: str) -> None:
         self._status_overlay = text
@@ -408,7 +429,7 @@ class VideoPoseCanvas(QFrame):
         self._landmarks_2d = []
         self._landmarks_3d = []
         self._current_idx = 0
-        self._status_overlay = "Import a Moroccan dance video, Load CSV to 3D, or preview a Demo Dance"
+        self._status_overlay = "Import a video, load an extracted CSV, or preview a demo dance"
         self.update()
 
     def release_capture(self) -> None:
@@ -424,7 +445,7 @@ class VideoPoseCanvas(QFrame):
         """Show the initial frame of a newly imported video before analysis begins."""
         self.clear()
         self._video_path = Path(video_path)
-        self._status_overlay = f"Loaded: {self._video_path.name} — Click 'Run Analysis' to extract & classify"
+        self._status_overlay = f"Loaded {self._video_path.name} — Click Run Analysis to extract and classify"
         self._load_video_frame_pixmap(0)
         self.update()
 
@@ -450,7 +471,7 @@ class VideoPoseCanvas(QFrame):
         self.update()
 
     def set_frame_index(self, frame_idx: int) -> None:
-        """Update displayed frame & 2D pose overlay synchronously with 3D timeline scrubbing."""
+        """Update displayed frame and 2D pose overlay synchronously with 3D scrubbing."""
         self._live_pixmap = None
         self._current_idx = max(0, int(frame_idx))
         if self._video_path is not None:
@@ -494,8 +515,8 @@ class VideoPoseCanvas(QFrame):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        inner = self.rect().adjusted(6, 6, -6, -6)
-        painter.fillRect(inner, QColor(Palette.BG_APP))
+        inner = self.rect().adjusted(4, 4, -4, -4)
+        painter.fillRect(inner, QColor(Palette.BG_STAGE))
 
         pixmap = self._live_pixmap if self._live_pixmap is not None else self._cached_video_pixmap
         if pixmap is not None and not pixmap.isNull():
@@ -515,23 +536,27 @@ class VideoPoseCanvas(QFrame):
                     self._draw_norm_skeleton(painter, target_rect, lm_frame)
             return
 
-        # No video frame pixmap -> draw synthetic/world 3D pose projection if loaded
+        # No video frame pixmap -> draw 3D world projection if a CSV/demo sequence is active
         if 0 <= self._current_idx < len(self._landmarks_3d):
             self._draw_world_skeleton_projection(painter, inner, self._landmarks_3d[self._current_idx])
             if self._status_overlay:
                 painter.setPen(QColor(Palette.TEXT_MUTED))
                 painter.drawText(
-                    inner.adjusted(10, 8, -10, -8),
+                    inner.adjusted(12, 8, -12, -8),
                     Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
                     self._status_overlay,
                 )
             return
 
-        # Empty idle placeholder
+        # Empty-state placeholder with single subtle Khatam motif
+        center_x = inner.center().x()
+        center_y = inner.center().y() - 28
+        paint_khatam_star(painter, center_x, center_y, 28.0, color=Palette.BORDER, stroke_width=1.5)
         painter.setPen(QColor(Palette.TEXT_MUTED))
+        text_rect = QRect(inner.x() + 24, int(center_y + 38), max(120, inner.width() - 48), 52)
         painter.drawText(
-            inner.adjusted(20, 20, -20, -20),
-            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            text_rect,
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
             self._status_overlay,
         )
 
@@ -550,8 +575,7 @@ class VideoPoseCanvas(QFrame):
             vis = float(lm[3]) if len(lm) > 3 else 1.0
             pts.append((ox + float(lm[0]) * w, oy + float(lm[1]) * h, vis))
 
-        bone_pen = QPen(QColor(Palette.ACCENT), 2.2)
-        painter.setPen(bone_pen)
+        painter.setPen(QPen(QColor(Palette.ACCENT), 2.0))
         for a, b in POSE_SKELETON_EDGES:
             x1, y1, v1 = pts[a]
             x2, y2, v2 = pts[b]
@@ -562,7 +586,7 @@ class VideoPoseCanvas(QFrame):
         painter.setPen(Qt.PenStyle.NoPen)
         for px, py, vis in pts:
             if vis > 0.15:
-                painter.drawEllipse(QPointF(px, py), 3.2, 3.2)
+                painter.drawEllipse(QPointF(px, py), 3.0, 3.0)
 
     @staticmethod
     def _draw_world_skeleton_projection(
@@ -573,9 +597,7 @@ class VideoPoseCanvas(QFrame):
         if len(landmarks_33x3) < NUM_POSE_LANDMARKS:
             return
 
-        # Subtle stage grid lines
-        grid_pen = QPen(QColor(35, 40, 54), 1.0)
-        painter.setPen(grid_pen)
+        painter.setPen(QPen(QColor(Palette.BORDER), 1.0))
         cx = bounds.center().x()
         cy = bounds.center().y() + int(bounds.height() * 0.04)
         scale = min(bounds.width(), bounds.height()) * 0.40
@@ -587,20 +609,20 @@ class VideoPoseCanvas(QFrame):
             y = float(lm[1]) if math.isfinite(float(lm[1])) else 0.0
             pts_2d.append(QPointF(cx + x * scale, cy + y * scale))
 
-        painter.setPen(QPen(QColor(Palette.ACCENT), 2.6))
+        painter.setPen(QPen(QColor(Palette.ACCENT), 2.2))
         for a, b in POSE_SKELETON_EDGES:
             painter.drawLine(pts_2d[a], pts_2d[b])
 
         painter.setBrush(QColor(Palette.SUCCESS))
         painter.setPen(Qt.PenStyle.NoPen)
         for pt in pts_2d:
-            painter.drawEllipse(pt, 3.6, 3.6)
+            painter.drawEllipse(pt, 3.2, 3.2)
 
 
 class StudioView(QWidget):
-    """Home / Studio workspace: 2D Pose Preview + Live 3D Character Viewport + Classification Strip."""
+    """Home / Studio workspace: 2D Pose Preview, Live 3D Character Viewport & Classification Summary."""
 
-    stage_clicked = Signal(int)  # noqa: unused placeholder kept clean
+    stage_clicked = Signal(int)
     stage_changed = Signal(int)
     log_message = Signal(str, str)
     import_video_clicked = Signal()
@@ -621,11 +643,12 @@ class StudioView(QWidget):
         label_names: dict[str, str] | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("StudioPage")
         self._total_frames: int = 0
         self._fps: float = 30.0
         self._classes: tuple[str, ...] = tuple(classes)
         self._label_names: dict[str, str] = dict(label_names or {})
-        self._class_bars: dict[str, QProgressBar] = {}
+        self._class_bars: dict[str, ProgressBar] = {}
         self._class_pct_labels: dict[str, QLabel] = {}
         self._class_name_labels: dict[str, QLabel] = {}
         self._bars_widget: QWidget | None = None
@@ -634,30 +657,25 @@ class StudioView(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 14)
-        root.setSpacing(12)
+        root.setContentsMargins(24, 16, 24, 16)
+        root.setSpacing(16)
 
-        # Top Studio Action Bar (2 compact rows: Source/Demo controls + Tracking/Analysis actions)
-        toolbar_card = QFrame(self)
-        toolbar_card.setObjectName("CardWidget")
+        # Top Studio Action Bar (2 compact aligned rows)
+        toolbar_card = StudioSimpleCard(self)
         tb_root = QVBoxLayout(toolbar_card)
-        tb_root.setContentsMargins(14, 10, 14, 10)
+        tb_root.setContentsMargins(16, 12, 16, 12)
         tb_root.setSpacing(8)
 
         source_row = QHBoxLayout()
         source_row.setContentsMargins(0, 0, 0, 0)
-        source_row.setSpacing(10)
+        source_row.setSpacing(8)
 
-        self.import_btn = QPushButton("Import Video", toolbar_card)
-        self.import_btn.setProperty("variant", "secondary")
-        self.import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.import_btn = PushButton(FluentIcon.VIDEO, "Import Video", toolbar_card)
         self.import_btn.clicked.connect(self.import_video_clicked.emit)
         source_row.addWidget(self.import_btn)
 
-        self.load_csv_btn = QPushButton("Load CSV to 3D", toolbar_card)
-        self.load_csv_btn.setProperty("variant", "secondary")
-        self.load_csv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.load_csv_btn.setToolTip("Load an exported pose CSV from data/extracted_csv/ directly into the 3D viewport")
+        self.load_csv_btn = PushButton(FluentIcon.DOCUMENT, "Load CSV to 3D", toolbar_card)
+        self.load_csv_btn.setToolTip("Load an extracted pose CSV from data/extracted_csv/ directly into the 3D viewport")
         self.load_csv_btn.clicked.connect(self.load_csv_clicked.emit)
         source_row.addWidget(self.load_csv_btn)
 
@@ -666,15 +684,14 @@ class StudioView(QWidget):
 
         source_row.addStretch(1)
 
-        self.demo_combo = QComboBox(toolbar_card)
+        self.demo_combo = ComboBox(toolbar_card)
+        self.demo_combo.setMinimumWidth(160)
         for cls_name in PROCEDURAL_DEMO_CLASSES:
             display = get_display_label(cls_name, self._label_names)
-            self.demo_combo.addItem(f"{display} Demo", cls_name)
+            self.demo_combo.addItem(f"{display} Demo", userData=cls_name)
         source_row.addWidget(self.demo_combo)
 
-        self.load_demo_btn = QPushButton("Preview Demo 3D", toolbar_card)
-        self.load_demo_btn.setProperty("variant", "ghost")
-        self.load_demo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.load_demo_btn = TransparentPushButton(FluentIcon.PLAY, "Preview Demo 3D", toolbar_card)
         self.load_demo_btn.clicked.connect(
             lambda: self.load_demo_clicked.emit(str(self.demo_combo.currentData()))
         )
@@ -683,31 +700,30 @@ class StudioView(QWidget):
 
         track_row = QHBoxLayout()
         track_row.setContentsMargins(0, 0, 0, 0)
-        track_row.setSpacing(10)
+        track_row.setSpacing(8)
 
-        track_row.addWidget(QLabel("Tracking:", toolbar_card))
-        self.tracking_mode_combo = QComboBox(toolbar_card)
-        self.tracking_mode_combo.addItem("Single Dancer", TrackingMode.SINGLE_DANCER.value)
-        self.tracking_mode_combo.addItem("Multi-Dancer Tracking", TrackingMode.MULTI_DANCER.value)
+        track_row.addWidget(_body_label("Tracking", toolbar_card))
+        self.tracking_mode_combo = ComboBox(toolbar_card)
+        self.tracking_mode_combo.setMinimumWidth(180)
+        self.tracking_mode_combo.addItem("Single Dancer", userData=TrackingMode.SINGLE_DANCER.value)
+        self.tracking_mode_combo.addItem("Multi-Dancer Tracking", userData=TrackingMode.MULTI_DANCER.value)
         self.tracking_mode_combo.currentIndexChanged.connect(self._on_tracking_mode_changed)
         track_row.addWidget(self.tracking_mode_combo)
 
-        self.detect_dancers_btn = QPushButton("Detect Dancers", toolbar_card)
-        self.detect_dancers_btn.setProperty("variant", "secondary")
-        self.detect_dancers_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.detect_dancers_btn = PushButton(FluentIcon.PEOPLE, "Detect Dancers", toolbar_card)
         self.detect_dancers_btn.setEnabled(False)
         self.detect_dancers_btn.setToolTip("Detect people in the loaded video and populate ByteTrack IDs")
         self.detect_dancers_btn.clicked.connect(self.detect_dancers_clicked.emit)
         track_row.addWidget(self.detect_dancers_btn)
 
-        self.detected_dancers_combo = QComboBox(toolbar_card)
-        self.detected_dancers_combo.addItem("Auto (Highest Conf)", None)
-        self.detected_dancers_combo.setMinimumWidth(145)
+        self.detected_dancers_combo = ComboBox(toolbar_card)
+        self.detected_dancers_combo.addItem("Auto (Highest Conf)", userData=None)
+        self.detected_dancers_combo.setMinimumWidth(168)
         self.detected_dancers_combo.currentIndexChanged.connect(self._on_detected_dancer_selected)
         track_row.addWidget(self.detected_dancers_combo)
 
-        track_row.addWidget(QLabel("Track ID:", toolbar_card))
-        self.track_id_spin = QSpinBox(toolbar_card)
+        track_row.addWidget(_body_label("Track ID", toolbar_card))
+        self.track_id_spin = SpinBox(toolbar_card)
         self.track_id_spin.setRange(0, 999)
         self.track_id_spin.setSpecialValueText("Auto")
         self.track_id_spin.setToolTip("0 = Auto-select highest confidence person; >0 = specific ByteTrack ID")
@@ -716,14 +732,12 @@ class StudioView(QWidget):
 
         track_row.addStretch(1)
 
-        self.run_analysis_btn = QPushButton("Run Analysis", toolbar_card)
-        self.run_analysis_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.run_analysis_btn = PrimaryPushButton(FluentIcon.PLAY, "Run Analysis", toolbar_card)
         self.run_analysis_btn.setEnabled(False)
         self.run_analysis_btn.clicked.connect(self.run_analysis_clicked.emit)
         track_row.addWidget(self.run_analysis_btn)
 
-        self.cancel_btn = QPushButton("Cancel", toolbar_card)
-        self.cancel_btn.setProperty("variant", "ghost")
+        self.cancel_btn = TransparentPushButton(FluentIcon.CANCEL, "Cancel", toolbar_card)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_analysis_clicked.emit)
         track_row.addWidget(self.cancel_btn)
@@ -733,46 +747,43 @@ class StudioView(QWidget):
 
         # Dual Studio Stage: Left (2D Video + Pose Overlay) & Right (Live 3D Character)
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        splitter.setHandleWidth(8)
+        splitter.setHandleWidth(4)
         splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         left_card = create_card(
-            title="Input Video & 2D Pose Stage",
-            subtitle="Aspect-preserved video frame with synchronized MediaPipe 33-landmark skeleton overlay",
-            badge_text="2D Pose Stage",
-            badge_variant="accent",
+            title="Video & 2D Pose",
+            subtitle="Aspect-preserved frame with synchronized 33-landmark overlay",
+            badge_text="2D Stage",
+            badge_variant="neutral",
             parent=splitter,
         )
         self.video_canvas = VideoPoseCanvas(left_card)
         left_card.body_layout.addWidget(self.video_canvas, 1)
 
-        # Shared timeline scrubber & play/pause bar
         playback_row = QHBoxLayout()
         playback_row.setContentsMargins(0, 4, 0, 0)
         playback_row.setSpacing(8)
 
-        self.play_btn = QPushButton("Play", left_card)
-        self.play_btn.setProperty("variant", "secondary")
-        self.play_btn.setFixedWidth(84)
+        self.play_btn = PushButton(FluentIcon.PLAY, "Play", left_card)
+        self.play_btn.setFixedWidth(92)
         self.play_btn.setEnabled(False)
         playback_row.addWidget(self.play_btn)
 
-        self.timeline_slider = QSlider(Qt.Orientation.Horizontal, left_card)
+        self.timeline_slider = Slider(Qt.Orientation.Horizontal, left_card)
         self.timeline_slider.setRange(0, 0)
         self.timeline_slider.setEnabled(False)
         playback_row.addWidget(self.timeline_slider, 1)
 
-        self.time_readout = QLabel("00:00.0 / 00:00.0  •  Frame 0/0", left_card)
-        self.time_readout.setObjectName("MutedText")
+        self.time_readout = _muted_label("00:00.0 / 00:00.0 | Frame 0/0", left_card)
         playback_row.addWidget(self.time_readout)
 
         left_card.body_layout.addLayout(playback_row)
 
         right_card = create_card(
-            title="Live 3D Character Viewport",
-            subtitle="QtQuick3D 13-joint Moroccan dancer rig • Orbit, zoom & camera presets",
-            badge_text="QtQuick3D",
-            badge_variant="crimson",
+            title="3D Character Viewport",
+            subtitle="13-joint articulated rig — orbit, zoom, and camera presets",
+            badge_text="3D Stage",
+            badge_variant="neutral",
             parent=splitter,
         )
         self.viewer_3d = CharacterViewer3D(parent=right_card)
@@ -781,20 +792,16 @@ class StudioView(QWidget):
         smoothing_row = QHBoxLayout()
         smoothing_row.setContentsMargins(0, 4, 0, 0)
         smoothing_row.setSpacing(8)
-        smoothing_lbl = QLabel("Smoothing:", right_card)
-        self.smoothing_slider = QSlider(Qt.Orientation.Horizontal, right_card)
+        smoothing_row.addWidget(_body_label("Smoothing", right_card))
+        self.smoothing_slider = Slider(Qt.Orientation.Horizontal, right_card)
         self.smoothing_slider.setRange(0, 100)
         self.smoothing_slider.setValue(DEFAULT_SMOOTHING_PERCENT)
-        self.smoothing_slider.setToolTip(
-            "0% = Unsmoothed raw per-frame motion • 100% = Full temporal smoothing"
-        )
-        self.smoothing_value_label = QLabel(f"{DEFAULT_SMOOTHING_PERCENT}%", right_card)
-        self.smoothing_value_label.setObjectName("MutedText")
-        self.smoothing_value_label.setFixedWidth(42)
+        self.smoothing_slider.setToolTip("0% = Unsmoothed raw per-frame motion; 100% = Full temporal smoothing")
+        self.smoothing_value_label = _muted_label(f"{DEFAULT_SMOOTHING_PERCENT}%", right_card)
+        self.smoothing_value_label.setFixedWidth(40)
         self.smoothing_value_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        smoothing_row.addWidget(smoothing_lbl)
         smoothing_row.addWidget(self.smoothing_slider, 1)
         smoothing_row.addWidget(self.smoothing_value_label)
         right_card.body_layout.addLayout(smoothing_row)
@@ -804,47 +811,40 @@ class StudioView(QWidget):
         splitter.setSizes([640, 680])
         root.addWidget(splitter, 1)
 
-        # Bottom Strip: Prediction summary, class probabilities, movement pills, & 3D Export actions
-        summary_card = QFrame(self)
-        summary_card.setObjectName("CardWidget")
+        # Bottom Strip: Prediction summary, class probabilities, movement tags, & export actions
+        summary_card = StudioSimpleCard(self)
         sum_layout = QVBoxLayout(summary_card)
-        sum_layout.setContentsMargins(14, 10, 14, 10)
-        sum_layout.setSpacing(8)
+        sum_layout.setContentsMargins(20, 14, 20, 14)
+        sum_layout.setSpacing(10)
 
         top_sum = QHBoxLayout()
-        top_sum.setSpacing(12)
+        top_sum.setSpacing(16)
 
         pred_col = QVBoxLayout()
         pred_col.setSpacing(4)
-        pred_header = QLabel("DETECTED DANCE", summary_card)
-        pred_header.setStyleSheet(
-            f"color: {Palette.TEXT_MUTED}; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;"
-        )
+        pred_header = _muted_label("Detected dance", summary_card)
         pred_col.addWidget(pred_header)
 
         pred_row = QHBoxLayout()
         pred_row.setSpacing(8)
         self.detected_dance_badge = create_badge("Idle / Ready", variant="neutral", parent=summary_card)
         self.confidence_label = QLabel("—", summary_card)
-        self.confidence_label.setObjectName("MetricValue")
+        self.confidence_label.setObjectName("ConfidenceBigValue")
         pred_row.addWidget(self.detected_dance_badge)
         pred_row.addWidget(self.confidence_label)
         pred_col.addLayout(pred_row)
         top_sum.addLayout(pred_col)
 
-        # Per-class probability bars (dynamically rebuilt per catalog / checkpoint)
         self._bars_widget = QWidget(summary_card)
         self._bars_layout = QGridLayout(self._bars_widget)
-        self._bars_layout.setContentsMargins(8, 0, 8, 0)
-        self._bars_layout.setHorizontalSpacing(10)
+        self._bars_layout.setContentsMargins(12, 0, 12, 0)
+        self._bars_layout.setHorizontalSpacing(12)
         self._bars_layout.setVerticalSpacing(4)
         self._rebuild_probability_bars(self._classes, self._label_names)
-
         top_sum.addWidget(self._bars_widget, 1)
 
-        # Movement pills + Export buttons
         right_actions = QVBoxLayout()
-        right_actions.setSpacing(6)
+        right_actions.setSpacing(8)
 
         self.pills_row = QHBoxLayout()
         self.pills_row.setSpacing(6)
@@ -854,16 +854,14 @@ class StudioView(QWidget):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.reset_btn = QPushButton("Reset", summary_card)
-        self.reset_btn.setProperty("variant", "ghost")
+        self.reset_btn = TransparentPushButton("Reset", summary_card)
         self.reset_btn.clicked.connect(self.reset_studio_clicked.emit)
 
-        self.export_bvh_btn = QPushButton("Export Animation (.BVH)", summary_card)
-        self.export_bvh_btn.setProperty("variant", "secondary")
+        self.export_bvh_btn = PushButton(FluentIcon.SAVE, "Export .BVH", summary_card)
         self.export_bvh_btn.setEnabled(False)
         self.export_bvh_btn.clicked.connect(self.export_bvh_clicked.emit)
 
-        self.open_blender_btn = QPushButton("Open in Blender 5.3.0", summary_card)
+        self.open_blender_btn = PrimaryPushButton(FluentIcon.SHARE, "Open in Blender 5.3.0", summary_card)
         self.open_blender_btn.setEnabled(False)
         self.open_blender_btn.clicked.connect(self.open_blender_clicked.emit)
 
@@ -875,18 +873,15 @@ class StudioView(QWidget):
         top_sum.addLayout(right_actions)
         sum_layout.addLayout(top_sum)
 
-        # Inline Studio worker progress bar
         prog_row = QHBoxLayout()
-        prog_row.setSpacing(10)
-        self.progress_bar = QProgressBar(summary_card)
+        prog_row.setSpacing(12)
+        self.progress_bar = ProgressBar(summary_card)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFixedHeight(12)
-        self.progress_label = QLabel(
-            "Ready — Import a video, Load CSV to 3D, or preview a Demo 3D dance.",
+        self.progress_label = _muted_label(
+            "Ready — Import a video, load an extracted CSV, or preview a demo dance",
             summary_card,
         )
-        self.progress_label.setObjectName("MutedText")
         prog_row.addWidget(self.progress_bar, 1)
         prog_row.addWidget(self.progress_label)
         sum_layout.addLayout(prog_row)
@@ -901,7 +896,7 @@ class StudioView(QWidget):
         self.viewer_3d.frame_changed.connect(self._on_viewer_frame_changed)
         self.viewer_3d.playback_state_changed.connect(self._on_viewer_playback_changed)
         self.viewer_3d.status_message.connect(self.log_message.emit)
-        self.set_movement_tags(("Awaiting Video", "Idle Stance"))
+        self.set_movement_tags(("Awaiting Input", "Idle Stance"))
 
     def _on_tracking_mode_changed(self) -> None:
         is_multi = str(self.tracking_mode_combo.currentData()) == TrackingMode.MULTI_DANCER.value
@@ -920,7 +915,7 @@ class StudioView(QWidget):
     def reset_detected_dancers(self) -> None:
         self.detected_dancers_combo.blockSignals(True)
         self.detected_dancers_combo.clear()
-        self.detected_dancers_combo.addItem("Auto (Highest Conf)", None)
+        self.detected_dancers_combo.addItem("Auto (Highest Conf)", userData=None)
         self.detected_dancers_combo.blockSignals(False)
         self.track_id_spin.setValue(0)
 
@@ -941,11 +936,12 @@ class StudioView(QWidget):
         tot_t = (total_frames / self._fps) if (self._fps > 0 and total_frames > 0) else 0.0
         display_frame = (frame_idx + 1) if total_frames > 0 else 0
         self.time_readout.setText(
-            f"{_format_seconds(cur_t)} / {_format_seconds(tot_t)}  •  Frame {display_frame}/{total_frames}"
+            f"{_format_seconds(cur_t)} / {_format_seconds(tot_t)} | Frame {display_frame}/{total_frames}"
         )
 
     def _on_viewer_playback_changed(self, is_playing: bool) -> None:
         self.play_btn.setText("Pause" if is_playing else "Play")
+        self.play_btn.setIcon(FluentIcon.PAUSE if is_playing else FluentIcon.PLAY)
 
     def _on_viewer_smoothing_changed(self, percent: int) -> None:
         self.smoothing_value_label.setText(f"{percent}%")
@@ -962,7 +958,7 @@ class StudioView(QWidget):
                 widget.deleteLater()
         for idx, tag in enumerate(tags):
             variant = "accent" if idx == 0 else "neutral"
-            badge = create_badge(tag, variant=variant, parent=self._movement_container, show_dot=False)
+            badge = create_badge(tag, variant=variant, parent=self._movement_container)
             self.pills_row.addWidget(badge)
 
     def _rebuild_probability_bars(
@@ -983,23 +979,20 @@ class StudioView(QWidget):
 
         effective_labels = {**self._label_names, **(label_names or {})}
         if not classes:
-            empty_lbl = QLabel("No dance categories discovered", self._bars_widget)
-            empty_lbl.setObjectName("MutedText")
+            empty_lbl = _muted_label("No dance categories discovered", self._bars_widget)
             self._bars_layout.addWidget(empty_lbl, 0, 0)
             return
 
         for idx, cls_name in enumerate(classes):
             display = get_display_label(cls_name, effective_labels)
-            lbl = QLabel(display, self._bars_widget)
+            lbl = _body_label(display, self._bars_widget)
             lbl.setMinimumWidth(96)
-            bar = QProgressBar(self._bars_widget)
+            bar = ProgressBar(self._bars_widget)
             bar.setRange(0, 100)
             bar.setValue(0)
-            bar.setTextVisible(False)
-            bar.setFixedHeight(10)
-            pct_lbl = QLabel("0.0%", self._bars_widget)
-            pct_lbl.setObjectName("MutedText")
-            pct_lbl.setMinimumWidth(46)
+            bar.setFixedHeight(6)
+            pct_lbl = _muted_label("0.0%", self._bars_widget)
+            pct_lbl.setMinimumWidth(48)
             pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
             self._bars_layout.addWidget(lbl, idx, 0)
@@ -1094,24 +1087,24 @@ class StudioView(QWidget):
         self.play_btn.setEnabled(False)
         self.timeline_slider.setEnabled(False)
         self.timeline_slider.setRange(0, 0)
-        self.time_readout.setText("00:00.0 / 00:00.0  •  Frame 0/0")
+        self.time_readout.setText("00:00.0 / 00:00.0 | Frame 0/0")
         self.progress_bar.setValue(0)
         self.progress_label.setText(
-            "Ready — Import a video, Load CSV to 3D, or preview a Demo 3D dance."
+            "Ready — Import a video, load an extracted CSV, or preview a demo dance"
         )
         self.set_classification_summary(
             "Idle / Ready",
             "neutral",
             "—",
             {c: 0.0 for c in self._classes},
-            ("Awaiting Video", "Idle Stance"),
+            ("Awaiting Input", "Idle Stance"),
             label_names=self._label_names,
         )
         self.stage_changed.emit(0)
 
 
-class MainWindow(QMainWindow):
-    """Primary desktop window with 5-tab sidebar, 4-stage pipeline stepper, 3D Studio, and log drawer."""
+class MainWindow(FluentWindow):
+    """Moroccan Dark Studio FluentWindow with 5 sub-interfaces, 4-stage stepper, 3D viewport, and log drawer."""
 
     log_requested = Signal(str, str)
 
@@ -1145,12 +1138,16 @@ class MainWindow(QMainWindow):
         self._bvh_worker: BVHExportWorker | None = None
         self._blender_worker: BlenderExportWorker | None = None
 
+        self.setMicaEffectEnabled(False)
+        self.setCustomBackgroundColor(QColor(Palette.BG_APP), QColor(Palette.BG_APP))
         self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(create_khatam_icon(Palette.ACCENT, size=24, stroke_width=1.5))
         self.resize(1440, 920)
         self.setMinimumSize(1120, 740)
+        self.navigationInterface.setExpandWidth(220)
 
-        self.nav_buttons: list[QPushButton] = []
-        self._model_camera_buttons: dict[str, QPushButton] = {}
+        self._pages: list[QWidget] = []
+        self._model_camera_buttons: dict[str, TogglePushButton] = {}
         self._class_folders: dict[str, Path] = {}
         self._dance_classes: tuple[str, ...] = ()
         self._label_names: dict[str, str] = {}
@@ -1162,13 +1159,17 @@ class MainWindow(QMainWindow):
         self.studio_workspace.log_message.connect(self.log)
         self.pipeline_stepper.stage_clicked.connect(self._on_stepper_clicked)
 
-        # Collapse console by default so Live 3D Studio gets maximum space
+        # Keep workspace focused on the 3D stage at launch
         self.log_drawer.set_expanded(False)
 
         self.refresh_status_badges()
         self.refresh_dataset_counts()
         self.switch_section(0)
         self._emit_startup_logs()
+
+        ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "khatam_icon.svg"
+        self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.setWindowTitle("Moroccan Dance AI")
 
     def _reload_dance_catalog(self) -> None:
         self._class_folders = discover_class_folders(self.raw_videos_dir)
@@ -1188,160 +1189,125 @@ class MainWindow(QMainWindow):
         merged = {**self._label_names, **(overrides or {})}
         return get_display_label(class_key, label_names=merged)
 
+    def _notify(self, title: str, content: str, level: str = "info") -> None:
+        """Display a non-blocking Fluent InfoBar notification."""
+        kind = level.lower().strip()
+        if kind == "success":
+            fn = InfoBar.success
+            duration = 3200
+        elif kind in {"warn", "warning"}:
+            fn = InfoBar.warning
+            duration = 4500
+        elif kind == "error":
+            fn = InfoBar.error
+            duration = 6000
+        else:
+            fn = InfoBar.info
+            duration = 3000
+
+        fn(
+            title=title,
+            content=content,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=duration,
+            parent=self,
+        )
+
     def _build_ui(self) -> None:
-        central_widget = QWidget(self)
-        self.setCentralWidget(central_widget)
+        # Embed PipelineStepper above stackedWidget and LogDrawer below stackedWidget
+        self.widgetLayout.removeWidget(self.stackedWidget)
+        workspace_col = QVBoxLayout()
+        workspace_col.setContentsMargins(0, 0, 0, 0)
+        workspace_col.setSpacing(0)
 
-        root_layout = QHBoxLayout(central_widget)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        root_layout.addWidget(self._build_sidebar())
+        self.pipeline_stepper = PipelineStepper(self)
+        self.device_badge = self.pipeline_stepper.device_badge
+        self.model_badge = self.pipeline_stepper.model_badge
+        self.pose_badge = self.pipeline_stepper.pose_badge
+        workspace_col.addWidget(self.pipeline_stepper)
 
-        right_column = QWidget(central_widget)
-        right_layout = QVBoxLayout(right_column)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
+        workspace_col.addWidget(self.stackedWidget, 1)
 
-        right_layout.addWidget(self._build_top_bar())
-        self.pipeline_stepper = PipelineStepper(right_column)
-        right_layout.addWidget(self.pipeline_stepper)
+        self.log_drawer = LogDrawer(self)
+        workspace_col.addWidget(self.log_drawer)
+        self.widgetLayout.addLayout(workspace_col, 1)
 
-        self.page_stack = QStackedWidget(right_column)
-        self.page_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-
+        # Build pages and register Fluent sub-interfaces
         self.studio_workspace = StudioView(
-            self.page_stack,
+            self,
             classes=self._dance_classes,
             label_names=self._label_names,
         )
         self._wire_studio_signals()
 
-        self.page_stack.addWidget(self.studio_workspace)  # 0: Home / Studio
-        self.page_stack.addWidget(self._wrap_scroll_page(self._build_analysis_page()))  # 1: Dance Analysis
-        self.page_stack.addWidget(self._wrap_scroll_page(self._build_3d_model_page()))  # 2: 3D Model
-        self.page_stack.addWidget(self._wrap_scroll_page(self._build_dataset_page()))  # 3: Dataset
-        self.page_stack.addWidget(self._wrap_scroll_page(self._build_settings_page()))  # 4: Settings
-        right_layout.addWidget(self.page_stack, 1)
+        analysis_scroll = self._wrap_scroll_page(self._build_analysis_page(), NAV_SECTIONS[1].object_name)
+        model_3d_scroll = self._wrap_scroll_page(self._build_3d_model_page(), NAV_SECTIONS[2].object_name)
+        dataset_scroll = self._wrap_scroll_page(self._build_dataset_page(), NAV_SECTIONS[3].object_name)
+        settings_scroll = self._wrap_scroll_page(self._build_settings_page(), NAV_SECTIONS[4].object_name)
 
-        self.log_drawer = LogDrawer(right_column)
-        right_layout.addWidget(self.log_drawer)
-        root_layout.addWidget(right_column, 1)
+        self._pages = [
+            self.studio_workspace,
+            analysis_scroll,
+            model_3d_scroll,
+            dataset_scroll,
+            settings_scroll,
+        ]
 
-    def _build_sidebar(self) -> QFrame:
-        sidebar = QFrame(self)
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(232)
+        self.addSubInterface(
+            self.studio_workspace,
+            FluentIcon.HOME,
+            NAV_SECTIONS[0].nav_label,
+            position=NavigationItemPosition.TOP,
+            isTransparent=True,
+        )
+        self.addSubInterface(
+            analysis_scroll,
+            FluentIcon.ROBOT,
+            NAV_SECTIONS[1].nav_label,
+            position=NavigationItemPosition.TOP,
+            isTransparent=True,
+        )
+        self.addSubInterface(
+            model_3d_scroll,
+            FluentIcon.VIEW,
+            NAV_SECTIONS[2].nav_label,
+            position=NavigationItemPosition.TOP,
+            isTransparent=True,
+        )
+        self.addSubInterface(
+            dataset_scroll,
+            FluentIcon.FOLDER,
+            NAV_SECTIONS[3].nav_label,
+            position=NavigationItemPosition.TOP,
+            isTransparent=True,
+        )
 
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(0, 0, 0, 14)
-        layout.setSpacing(4)
+        self.navigationInterface.addItem(
+            routeKey="toggle_logs_action",
+            icon=FluentIcon.COMMAND_PROMPT,
+            text="Activity Logs",
+            onClick=self._toggle_logs_from_sidebar,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+            tooltip="Show or collapse the activity log drawer",
+        )
+        self.addSubInterface(
+            settings_scroll,
+            FluentIcon.SETTING,
+            NAV_SECTIONS[4].nav_label,
+            position=NavigationItemPosition.BOTTOM,
+            isTransparent=True,
+        )
 
-        brand_container = QWidget(sidebar)
-        brand_layout = QHBoxLayout(brand_container)
-        brand_layout.setContentsMargins(16, 18, 16, 14)
-        brand_layout.setSpacing(12)
-
-        emblem = QFrame(brand_container)
-        emblem.setObjectName("BrandBadge")
-        emblem.setFixedSize(38, 38)
-        emblem_layout = QVBoxLayout(emblem)
-        emblem_layout.setContentsMargins(0, 0, 0, 0)
-        emblem_label = QLabel("MD", emblem)
-        emblem_label.setObjectName("BrandIconLabel")
-        emblem_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        emblem_layout.addWidget(emblem_label)
-        brand_layout.addWidget(emblem)
-
-        brand_text_col = QVBoxLayout()
-        brand_text_col.setContentsMargins(0, 0, 0, 0)
-        brand_text_col.setSpacing(2)
-        brand_title = QLabel(APP_NAME, brand_container)
-        brand_title.setObjectName("BrandTitle")
-        brand_text_col.addWidget(brand_title)
-        brand_subtitle = QLabel("3D Motion & LSTM Studio", brand_container)
-        brand_subtitle.setObjectName("BrandSubtitle")
-        brand_text_col.addWidget(brand_subtitle)
-
-        brand_layout.addLayout(brand_text_col, 1)
-        layout.addWidget(brand_container)
-
-        top_divider = QFrame(sidebar)
-        top_divider.setObjectName("HorizontalDivider")
-        layout.addWidget(top_divider)
-
-        nav_heading = QLabel("WORKSPACE", sidebar)
-        nav_heading.setObjectName("SidebarSectionLabel")
-        layout.addWidget(nav_heading)
-
-        for idx, section in enumerate(NAV_SECTIONS):
-            btn = QPushButton(section.nav_label, sidebar)
-            btn.setObjectName("SidebarNavButton")
-            btn.setCheckable(True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _checked=False, index=idx: self.switch_section(index))
-            self.nav_buttons.append(btn)
-            layout.addWidget(btn)
-
-        layout.addStretch(1)
-
-        bottom_divider = QFrame(sidebar)
-        bottom_divider.setObjectName("HorizontalDivider")
-        layout.addWidget(bottom_divider)
-
-        footer = QWidget(sidebar)
-        footer_layout = QVBoxLayout(footer)
-        footer_layout.setContentsMargins(14, 10, 14, 0)
-        footer_layout.setSpacing(8)
-
-        self.sidebar_logs_btn = QPushButton("Toggle Console Logs", footer)
-        self.sidebar_logs_btn.setProperty("variant", "ghost")
-        self.sidebar_logs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sidebar_logs_btn.clicked.connect(self._toggle_logs_from_sidebar)
-        footer_layout.addWidget(self.sidebar_logs_btn)
-
-        version_label = QLabel("Studio UI + QtQuick3D", footer)
-        version_label.setObjectName("SidebarFooterVersion")
-        version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        footer_layout.addWidget(version_label)
-
-        layout.addWidget(footer)
-        return sidebar
-
-    def _build_top_bar(self) -> QFrame:
-        top_bar = QFrame(self)
-        top_bar.setObjectName("TopBar")
-        top_bar.setFixedHeight(58)
-
-        layout = QHBoxLayout(top_bar)
-        layout.setContentsMargins(22, 8, 22, 8)
-        layout.setSpacing(10)
-
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(2)
-
-        header_title = QLabel(APP_NAME, top_bar)
-        header_title.setObjectName("HeaderTitle")
-        title_col.addWidget(header_title)
-
-        self.header_breadcrumb = QLabel(NAV_SECTIONS[0].subtitle, top_bar)
-        self.header_breadcrumb.setObjectName("HeaderBreadcrumb")
-        title_col.addWidget(self.header_breadcrumb)
-        layout.addLayout(title_col, 1)
-
-        self.device_badge: StatusBadge = create_badge("CPU Mode", variant="warning", parent=top_bar)
-        self.model_badge: StatusBadge = create_badge("No Model", variant="warning", parent=top_bar)
-        self.pose_badge: StatusBadge = create_badge("Pose Task Missing", variant="neutral", parent=top_bar)
-
-        layout.addWidget(self.device_badge)
-        layout.addWidget(self.model_badge)
-        layout.addWidget(self.pose_badge)
-        return top_bar
-
-    def _wrap_scroll_page(self, content: QWidget) -> QScrollArea:
-        scroll = QScrollArea(self)
+    def _wrap_scroll_page(self, content: QWidget, object_name: str) -> SmoothScrollArea:
+        scroll = SmoothScrollArea(self)
+        scroll.setObjectName(object_name)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.enableTransparentBackground()
+        content.setStyleSheet("background-color: transparent;")
         scroll.setWidget(content)
         return scroll
 
@@ -1352,115 +1318,121 @@ class MainWindow(QMainWindow):
     def _build_analysis_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 22, 24, 24)
+        layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
         layout.addWidget(
             create_section_header(
                 "Dance Analysis & LSTM Training",
-                "Normalize 33-landmark pose sequences, generate sliding windows, and train the PyTorch DanceLSTM classifier.",
+                "Normalize 33-landmark pose sequences, slice sliding windows, and train the PyTorch DanceLSTM classifier.",
             )
         )
 
         cfg_card = create_card(
             title="Training Dataset & Hyperparameters",
-            subtitle="Configure PosePreprocessor sequence windowing and DanceLSTM training options",
+            subtitle="Configure PosePreprocessor windowing and DanceLSTM training parameters",
             badge_text="Stage 2 • PyTorch",
             badge_variant="accent",
         )
         form = QGridLayout()
-        form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(12)
 
-        self.train_csv_dir_edit = QLineEdit(str(self.extracted_csv_dir), cfg_card)
-        browse_csv_btn = QPushButton("Browse...", cfg_card)
-        browse_csv_btn.setProperty("variant", "ghost")
-        browse_csv_btn.clicked.connect(lambda: self._browse_directory(self.train_csv_dir_edit, "Select Extracted CSV Folder"))
+        self.train_csv_dir_edit = LineEdit(cfg_card)
+        self.train_csv_dir_edit.setText(str(self.extracted_csv_dir))
+        browse_csv_btn = TransparentPushButton(FluentIcon.FOLDER, "Browse", cfg_card)
+        browse_csv_btn.clicked.connect(
+            lambda: self._browse_directory(self.train_csv_dir_edit, "Select Extracted CSV Folder")
+        )
 
-        self.train_ckpt_edit = QLineEdit(str(self.models_dir / "dance_lstm.pt"), cfg_card)
-        browse_ckpt_btn = QPushButton("Browse...", cfg_card)
-        browse_ckpt_btn.setProperty("variant", "ghost")
-        browse_ckpt_btn.clicked.connect(lambda: self._browse_save_file(self.train_ckpt_edit, "Select Output Checkpoint", "PyTorch Checkpoint (*.pt)"))
+        self.train_ckpt_edit = LineEdit(cfg_card)
+        self.train_ckpt_edit.setText(str(self.models_dir / "dance_lstm.pt"))
+        browse_ckpt_btn = TransparentPushButton(FluentIcon.SAVE, "Browse", cfg_card)
+        browse_ckpt_btn.clicked.connect(
+            lambda: self._browse_save_file(
+                self.train_ckpt_edit,
+                "Select Output Checkpoint",
+                "PyTorch Checkpoint (*.pt)",
+            )
+        )
 
-        form.addWidget(QLabel("Extracted CSV Folder:", cfg_card), 0, 0)
+        form.addWidget(_body_label("Extracted CSV Folder", cfg_card), 0, 0)
         form.addWidget(self.train_csv_dir_edit, 0, 1, 1, 2)
         form.addWidget(browse_csv_btn, 0, 3)
 
-        form.addWidget(QLabel("Checkpoint Output:", cfg_card), 1, 0)
+        form.addWidget(_body_label("Checkpoint Output", cfg_card), 1, 0)
         form.addWidget(self.train_ckpt_edit, 1, 1, 1, 2)
         form.addWidget(browse_ckpt_btn, 1, 3)
 
-        self.epochs_spin = QSpinBox(cfg_card)
+        self.epochs_spin = SpinBox(cfg_card)
         self.epochs_spin.setRange(1, 500)
         self.epochs_spin.setValue(40)
 
-        self.batch_size_spin = QSpinBox(cfg_card)
+        self.batch_size_spin = SpinBox(cfg_card)
         self.batch_size_spin.setRange(1, 512)
         self.batch_size_spin.setValue(32)
 
-        self.hidden_size_spin = QSpinBox(cfg_card)
+        self.hidden_size_spin = SpinBox(cfg_card)
         self.hidden_size_spin.setRange(16, 1024)
         self.hidden_size_spin.setSingleStep(16)
         self.hidden_size_spin.setValue(128)
 
-        self.seq_len_spin = QSpinBox(cfg_card)
+        self.seq_len_spin = SpinBox(cfg_card)
         self.seq_len_spin.setRange(10, 300)
         self.seq_len_spin.setValue(60)
 
-        self.stride_spin = QSpinBox(cfg_card)
+        self.stride_spin = SpinBox(cfg_card)
         self.stride_spin.setRange(1, 120)
         self.stride_spin.setValue(15)
 
-        self.lr_spin = QDoubleSpinBox(cfg_card)
+        self.lr_spin = DoubleSpinBox(cfg_card)
         self.lr_spin.setDecimals(5)
         self.lr_spin.setRange(0.00001, 0.1)
         self.lr_spin.setSingleStep(0.0005)
         self.lr_spin.setValue(0.001)
 
-        self.dropout_spin = QDoubleSpinBox(cfg_card)
+        self.dropout_spin = DoubleSpinBox(cfg_card)
         self.dropout_spin.setDecimals(2)
         self.dropout_spin.setRange(0.0, 0.8)
         self.dropout_spin.setSingleStep(0.05)
         self.dropout_spin.setValue(0.30)
 
-        self.num_layers_spin = QSpinBox(cfg_card)
+        self.num_layers_spin = SpinBox(cfg_card)
         self.num_layers_spin.setRange(1, 6)
         self.num_layers_spin.setValue(2)
 
-        form.addWidget(QLabel("Epochs:", cfg_card), 2, 0)
+        form.addWidget(_body_label("Epochs", cfg_card), 2, 0)
         form.addWidget(self.epochs_spin, 2, 1)
-        form.addWidget(QLabel("Batch Size:", cfg_card), 2, 2)
+        form.addWidget(_body_label("Batch Size", cfg_card), 2, 2)
         form.addWidget(self.batch_size_spin, 2, 3)
 
-        form.addWidget(QLabel("Hidden Size:", cfg_card), 3, 0)
+        form.addWidget(_body_label("Hidden Size", cfg_card), 3, 0)
         form.addWidget(self.hidden_size_spin, 3, 1)
-        form.addWidget(QLabel("LSTM Layers:", cfg_card), 3, 2)
+        form.addWidget(_body_label("LSTM Layers", cfg_card), 3, 2)
         form.addWidget(self.num_layers_spin, 3, 3)
 
-        form.addWidget(QLabel("Sequence Length:", cfg_card), 4, 0)
+        form.addWidget(_body_label("Sequence Length", cfg_card), 4, 0)
         form.addWidget(self.seq_len_spin, 4, 1)
-        form.addWidget(QLabel("Window Stride:", cfg_card), 4, 2)
+        form.addWidget(_body_label("Window Stride", cfg_card), 4, 2)
         form.addWidget(self.stride_spin, 4, 3)
 
-        form.addWidget(QLabel("Learning Rate:", cfg_card), 5, 0)
+        form.addWidget(_body_label("Learning Rate", cfg_card), 5, 0)
         form.addWidget(self.lr_spin, 5, 1)
-        form.addWidget(QLabel("Dropout:", cfg_card), 5, 2)
+        form.addWidget(_body_label("Dropout", cfg_card), 5, 2)
         form.addWidget(self.dropout_spin, 5, 3)
 
         cfg_card.body_layout.addLayout(form)
 
         action_row = QHBoxLayout()
-        action_row.setSpacing(10)
-        self.train_start_btn = QPushButton("Train LSTM Model", cfg_card)
-        self.train_start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        action_row.setSpacing(12)
+        self.train_start_btn = PrimaryPushButton(FluentIcon.PLAY, "Train LSTM Model", cfg_card)
         self.train_start_btn.clicked.connect(self._start_training)
 
-        self.train_cancel_btn = QPushButton("Cancel Training", cfg_card)
-        self.train_cancel_btn.setProperty("variant", "ghost")
+        self.train_cancel_btn = TransparentPushButton(FluentIcon.CANCEL, "Cancel Training", cfg_card)
         self.train_cancel_btn.setEnabled(False)
         self.train_cancel_btn.clicked.connect(self._cancel_training)
 
-        self.train_progress = QProgressBar(cfg_card)
+        self.train_progress = ProgressBar(cfg_card)
         self.train_progress.setRange(0, 100)
         self.train_progress.setValue(0)
 
@@ -1469,8 +1441,7 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.train_progress, 1)
         cfg_card.body_layout.addLayout(action_row)
 
-        self.train_status_label = QLabel("Ready to preprocess CSVs and train DanceLSTM.", cfg_card)
-        self.train_status_label.setObjectName("MutedText")
+        self.train_status_label = _muted_label("Ready to preprocess CSVs and train DanceLSTM", cfg_card)
         cfg_card.body_layout.addWidget(self.train_status_label)
         layout.addWidget(cfg_card)
 
@@ -1479,36 +1450,41 @@ class MainWindow(QMainWindow):
         results_row.setSpacing(16)
 
         metrics_card = create_card(
-            title="Live Epoch Metrics",
-            subtitle="Training & validation loss/accuracy streamed per epoch",
+            title="Epoch Metrics",
+            subtitle="Training and validation loss/accuracy per epoch",
             badge_text="History",
             badge_variant="neutral",
         )
-        self.metrics_summary_label = QLabel("Epoch: —  |  Train Acc: —  |  Val Acc: —  |  Val Loss: —", metrics_card)
+        self.metrics_summary_label = _body_label(
+            "Epoch — | Train Acc — | Val Acc — | Val Loss —",
+            metrics_card,
+        )
         self.metrics_summary_label.setStyleSheet(f"color: {Palette.TEXT_PRIMARY}; font-weight: 600;")
         metrics_card.body_layout.addWidget(self.metrics_summary_label)
 
-        self.epoch_table = QTableWidget(0, 5, metrics_card)
+        self.epoch_table = TableWidget(metrics_card)
+        self.epoch_table.setRowCount(0)
+        self.epoch_table.setColumnCount(5)
         self.epoch_table.setHorizontalHeaderLabels(["Epoch", "Train Loss", "Val Loss", "Train Acc", "Val Acc"])
         self.epoch_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.epoch_table.verticalHeader().setVisible(False)
         self.epoch_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.epoch_table.setMinimumHeight(230)
+        self.epoch_table.setMinimumHeight(240)
         metrics_card.body_layout.addWidget(self.epoch_table)
         results_row.addWidget(metrics_card, 3)
 
         cm_card = create_card(
-            title="Confusion Matrix Summary",
+            title="Confusion Matrix",
             subtitle="Validation counts (rows = true class, cols = predicted class)",
             badge_text=f"{len(self._dance_classes)} Classes",
-            badge_variant="crimson",
+            badge_variant="brass",
         )
         self.cm_badge = getattr(cm_card, "badge", None) or cm_card.findChild(StatusBadge)
-        self.confusion_table = QTableWidget(0, 0, cm_card)
+        self.confusion_table = TableWidget(cm_card)
         self.confusion_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.confusion_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.confusion_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.confusion_table.setMinimumHeight(230)
+        self.confusion_table.setMinimumHeight(240)
         self._configure_confusion_matrix(self._dance_classes, self._label_names)
         cm_card.body_layout.addWidget(self.confusion_table)
         results_row.addWidget(cm_card, 2)
@@ -1524,29 +1500,27 @@ class MainWindow(QMainWindow):
     def _build_3d_model_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 22, 24, 24)
+        layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
         layout.addWidget(
             create_section_header(
-                "3D Character Rig, BVH & Blender / Unity Hub",
-                "Control the 13-joint QtQuick3D character viewport, configure BVH smoothing/Euler options, and export to Blender 5.3.0 / Unity 6.6.",
+                "3D Character Rig, BVH & Blender / Unity",
+                "Control the 13-joint QtQuick3D rig, tune playback smoothing, export BVH files, and launch Blender 5.3.0.",
             )
         )
 
         rig_card = create_card(
-            title="QtQuick3D Viewport Camera & Playback Controls",
-            subtitle=f"{len(JOINT_NAMES)} articulated hierarchical nodes synchronized with Studio 3D Viewer",
-            badge_text="Active in Studio",
+            title="3D Viewport Camera & Playback",
+            subtitle=f"{len(JOINT_NAMES)} hierarchical joints synchronized with the Studio viewport",
+            badge_text="QtQuick3D",
             badge_variant="success",
         )
         cam_row = QHBoxLayout()
         cam_row.setSpacing(8)
-        cam_row.addWidget(QLabel("Camera Preset:", rig_card))
+        cam_row.addWidget(_body_label("Camera Preset", rig_card))
         for preset_key, preset_label in CAMERA_PRESETS:
-            btn = QPushButton(preset_label, rig_card)
-            btn.setProperty("preset", True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn = TogglePushButton(preset_label, rig_card)
             btn.clicked.connect(
                 lambda _checked=False, key=preset_key: self.studio_workspace.viewer_3d.set_camera_preset(key)
             )
@@ -1554,10 +1528,10 @@ class MainWindow(QMainWindow):
             self._model_camera_buttons[preset_key] = btn
 
         cam_row.addStretch(1)
-        cam_row.addWidget(QLabel("Playback Speed:", rig_card))
-        self.playback_speed_combo = QComboBox(rig_card)
+        cam_row.addWidget(_body_label("Playback Speed", rig_card))
+        self.playback_speed_combo = ComboBox(rig_card)
         for label, spd in (("0.25x", 0.25), ("0.5x", 0.5), ("1.0x", 1.0), ("1.25x", 1.25), ("1.5x", 1.5), ("2.0x", 2.0)):
-            self.playback_speed_combo.addItem(label, spd)
+            self.playback_speed_combo.addItem(label, userData=spd)
         self.playback_speed_combo.setCurrentIndex(2)
         self.playback_speed_combo.currentIndexChanged.connect(self._on_playback_speed_changed)
         cam_row.addWidget(self.playback_speed_combo)
@@ -1565,17 +1539,16 @@ class MainWindow(QMainWindow):
 
         model_smooth_row = QHBoxLayout()
         model_smooth_row.setSpacing(8)
-        model_smooth_row.addWidget(QLabel("Motion Smoothing:", rig_card))
+        model_smooth_row.addWidget(_body_label("Motion Smoothing", rig_card))
         initial_smooth = self.studio_workspace.viewer_3d.smoothing_percent()
-        self.model_smoothing_slider = QSlider(Qt.Orientation.Horizontal, rig_card)
+        self.model_smoothing_slider = Slider(Qt.Orientation.Horizontal, rig_card)
         self.model_smoothing_slider.setRange(0, 100)
         self.model_smoothing_slider.setValue(initial_smooth)
         self.model_smoothing_slider.setToolTip(
-            "0% = Unsmoothed raw per-frame motion • 100% = Full temporal smoothing"
+            "0% = Unsmoothed raw per-frame motion; 100% = Full temporal smoothing"
         )
-        self.model_smoothing_label = QLabel(f"{initial_smooth}%", rig_card)
-        self.model_smoothing_label.setObjectName("MutedText")
-        self.model_smoothing_label.setFixedWidth(42)
+        self.model_smoothing_label = _muted_label(f"{initial_smooth}%", rig_card)
+        self.model_smoothing_label.setFixedWidth(40)
         self.model_smoothing_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
@@ -1592,25 +1565,20 @@ class MainWindow(QMainWindow):
         self._add_bullet_rows(
             rig_card,
             (
-                ("Named Rig Hierarchy", ", ".join(JOINT_NAMES)),
-                ("Coordinate Convention", "Right-handed Y-up (cm scale), facing +Z, matching BVH HIERARCHY offsets."),
+                ("Rig Hierarchy", ", ".join(JOINT_NAMES)),
+                ("Coordinate System", "Right-handed Y-up (cm scale), facing +Z, matching BVH HIERARCHY offsets."),
             ),
         )
 
         mesh_row = QHBoxLayout()
         mesh_row.setSpacing(8)
-        self.custom_mesh_btn = QPushButton("Load Custom 3D Mesh (.glb/.mesh)...", rig_card)
-        self.custom_mesh_btn.setProperty("variant", "secondary")
-        self.custom_mesh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.custom_mesh_btn = PushButton(FluentIcon.FOLDER, "Load Custom 3D Mesh (.glb/.mesh)", rig_card)
         self.custom_mesh_btn.clicked.connect(self._on_load_custom_mesh_clicked)
 
-        self.reset_mesh_btn = QPushButton("Reset Built-in Rig", rig_card)
-        self.reset_mesh_btn.setProperty("variant", "ghost")
-        self.reset_mesh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_mesh_btn = TransparentPushButton("Reset Built-in Rig", rig_card)
         self.reset_mesh_btn.clicked.connect(self._on_reset_custom_mesh_clicked)
 
-        self.custom_mesh_label = QLabel("Viewport Character: Built-in Moroccan Dancer Rig", rig_card)
-        self.custom_mesh_label.setObjectName("MutedText")
+        self.custom_mesh_label = _muted_label("Viewport Character: Built-in Moroccan Dancer Rig", rig_card)
 
         mesh_row.addWidget(self.custom_mesh_btn)
         mesh_row.addWidget(self.reset_mesh_btn)
@@ -1625,58 +1593,56 @@ class MainWindow(QMainWindow):
             title="BVH Export, Blender 5.3.0 & Unity 6.6 Pipeline",
             subtitle="Smooth 3D trajectories, compute Euler joint rotations, launch Blender retargeting, or bake Unity FBX",
             badge_text="exports/bvh/",
-            badge_variant="crimson",
+            badge_variant="neutral",
         )
         exp_grid = QGridLayout()
-        exp_grid.setHorizontalSpacing(14)
-        exp_grid.setVerticalSpacing(10)
+        exp_grid.setHorizontalSpacing(16)
+        exp_grid.setVerticalSpacing(12)
 
-        self.bvh_smooth_combo = QComboBox(export_card)
+        self.bvh_smooth_combo = ComboBox(export_card)
         for method in ("savgol", "gaussian", "moving_average", "none"):
-            self.bvh_smooth_combo.addItem(method, method)
+            self.bvh_smooth_combo.addItem(method, userData=method)
 
-        self.bvh_window_spin = QSpinBox(export_card)
+        self.bvh_window_spin = SpinBox(export_card)
         self.bvh_window_spin.setRange(3, 31)
         self.bvh_window_spin.setSingleStep(2)
         self.bvh_window_spin.setValue(7)
 
-        self.bvh_order_combo = QComboBox(export_card)
+        self.bvh_order_combo = ComboBox(export_card)
         for order in ("ZXY", "XYZ", "YXZ"):
-            self.bvh_order_combo.addItem(order, order)
+            self.bvh_order_combo.addItem(order, userData=order)
 
-        self.bvh_fps_spin = QDoubleSpinBox(export_card)
+        self.bvh_fps_spin = DoubleSpinBox(export_card)
         self.bvh_fps_spin.setRange(1.0, 120.0)
         self.bvh_fps_spin.setValue(30.0)
 
-        self.last_bvh_edit = QLineEdit("", export_card)
+        self.last_bvh_edit = LineEdit(export_card)
         self.last_bvh_edit.setReadOnly(True)
         self.last_bvh_edit.setPlaceholderText("No .bvh exported yet in this session")
 
-        exp_grid.addWidget(QLabel("Smoothing Method:", export_card), 0, 0)
+        exp_grid.addWidget(_body_label("Smoothing Method", export_card), 0, 0)
         exp_grid.addWidget(self.bvh_smooth_combo, 0, 1)
-        exp_grid.addWidget(QLabel("Smoothing Window:", export_card), 0, 2)
+        exp_grid.addWidget(_body_label("Smoothing Window", export_card), 0, 2)
         exp_grid.addWidget(self.bvh_window_spin, 0, 3)
 
-        exp_grid.addWidget(QLabel("Euler Rotation Order:", export_card), 1, 0)
+        exp_grid.addWidget(_body_label("Euler Order", export_card), 1, 0)
         exp_grid.addWidget(self.bvh_order_combo, 1, 1)
-        exp_grid.addWidget(QLabel("Target Export FPS:", export_card), 1, 2)
+        exp_grid.addWidget(_body_label("Target Export FPS", export_card), 1, 2)
         exp_grid.addWidget(self.bvh_fps_spin, 1, 3)
 
-        exp_grid.addWidget(QLabel("Latest BVH Output:", export_card), 2, 0)
+        exp_grid.addWidget(_body_label("Latest BVH Output", export_card), 2, 0)
         exp_grid.addWidget(self.last_bvh_edit, 2, 1, 1, 3)
         export_card.body_layout.addLayout(exp_grid)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
-        self.page_export_bvh_btn = QPushButton("Export Current Sequence (.BVH)", export_card)
-        self.page_export_bvh_btn.setProperty("variant", "secondary")
+        btn_row.setSpacing(8)
+        self.page_export_bvh_btn = PushButton(FluentIcon.SAVE, "Export Current Sequence (.BVH)", export_card)
         self.page_export_bvh_btn.clicked.connect(self._on_export_bvh_clicked)
 
-        self.page_open_blender_btn = QPushButton("Open in Blender 5.3.0", export_card)
+        self.page_open_blender_btn = PrimaryPushButton(FluentIcon.SHARE, "Open in Blender 5.3.0", export_card)
         self.page_open_blender_btn.clicked.connect(self._on_open_blender_clicked)
 
-        self.page_export_fbx_btn = QPushButton("Export Unity 6.6 FBX (Headless Blender)", export_card)
-        self.page_export_fbx_btn.setProperty("variant", "ghost")
+        self.page_export_fbx_btn = TransparentPushButton("Export Unity 6.6 FBX (Headless Blender)", export_card)
         self.page_export_fbx_btn.clicked.connect(self._on_export_unity_fbx_clicked)
 
         btn_row.addWidget(self.page_export_bvh_btn)
@@ -1685,11 +1651,10 @@ class MainWindow(QMainWindow):
         btn_row.addStretch(1)
         export_card.body_layout.addLayout(btn_row)
 
-        self.export_3d_status = QLabel(
-            "Load or analyze a dance in Home / Studio, then export .BVH or retarget in Blender 5.3.0.",
+        self.export_3d_status = _muted_label(
+            "Load or analyze a dance in Home / Studio, then export .BVH or retarget in Blender 5.3.0",
             export_card,
         )
-        self.export_3d_status.setObjectName("MutedText")
         export_card.body_layout.addWidget(self.export_3d_status)
 
         layout.addWidget(export_card)
@@ -1697,55 +1662,51 @@ class MainWindow(QMainWindow):
         return page
 
     # ------------------------------------------------------------------
-    # Page 3: Dataset & Pose Extraction
+    # Page 3: Dataset & Pose Extraction (Zero Nested Cards)
     # ------------------------------------------------------------------
 
     def _build_dataset_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 22, 24, 24)
+        layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
-        layout.addWidget(
+        header_row = QHBoxLayout()
+        header_row.setSpacing(12)
+        header_row.addWidget(
             create_section_header(
                 "Dataset & 3D Pose Extraction",
-                "Inspect class video counts, isolate a target performer with YOLO + ByteTrack, and extract 33 MediaPipe 3D landmarks to CSV.",
-            )
+                f"Categories discovered from {self.raw_videos_dir} and extracted CSVs under {self.extracted_csv_dir}.",
+            ),
+            1,
         )
-
-        classes_card = create_card(
-            title="Dataset Inventory",
-            subtitle=f"Class folders under {self.raw_videos_dir} and extracted CSVs in {self.extracted_csv_dir}",
-            badge_text=f"{len(self._dance_classes)} Dance Classes",
-            badge_variant="accent" if self._dance_classes else "warning",
+        self._classes_card_badge = create_badge(
+            f"{len(self._dance_classes)} Classes",
+            variant="accent" if self._dance_classes else "warning",
+            parent=page,
         )
-        self._classes_card_badge = getattr(classes_card, "badge", None) or classes_card.findChild(StatusBadge)
-        inv_top = QHBoxLayout()
-        self.csv_count_badge = create_badge("0 CSVs Extracted", variant="neutral", parent=classes_card)
-        self.ds_load_csv_3d_btn = QPushButton("Load CSV to 3D...", classes_card)
-        self.ds_load_csv_3d_btn.setProperty("variant", "secondary")
-        self.ds_load_csv_3d_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.csv_count_badge = create_badge("0 CSVs Extracted", variant="neutral", parent=page)
+        self.ds_load_csv_3d_btn = PushButton(FluentIcon.DOCUMENT, "Load CSV to 3D", page)
         self.ds_load_csv_3d_btn.setToolTip("Open an extracted pose CSV and replay it directly in the 3D Studio viewport")
         self.ds_load_csv_3d_btn.clicked.connect(self._on_studio_load_csv)
-        refresh_btn = QPushButton("Refresh Counts", classes_card)
-        refresh_btn.setProperty("variant", "ghost")
+        refresh_btn = TransparentPushButton(FluentIcon.SYNC, "Refresh Counts", page)
         refresh_btn.clicked.connect(self.refresh_dataset_counts)
-        inv_top.addWidget(self.csv_count_badge)
-        inv_top.addStretch(1)
-        inv_top.addWidget(self.ds_load_csv_3d_btn)
-        inv_top.addWidget(refresh_btn)
-        classes_card.body_layout.addLayout(inv_top)
 
-        self._class_cards_container = QWidget(classes_card)
+        header_row.addWidget(self._classes_card_badge, 0, Qt.AlignmentFlag.AlignTop)
+        header_row.addWidget(self.csv_count_badge, 0, Qt.AlignmentFlag.AlignTop)
+        header_row.addWidget(self.ds_load_csv_3d_btn, 0, Qt.AlignmentFlag.AlignTop)
+        header_row.addWidget(refresh_btn, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(header_row)
+
+        # Flat grid of category cards directly on page canvas (no outer wrapper card)
+        self._class_cards_container = QWidget(page)
         self._class_cards_grid = QGridLayout(self._class_cards_container)
         self._class_cards_grid.setContentsMargins(0, 0, 0, 0)
-        self._class_cards_grid.setHorizontalSpacing(14)
-        self._class_cards_grid.setVerticalSpacing(12)
+        self._class_cards_grid.setHorizontalSpacing(16)
+        self._class_cards_grid.setVerticalSpacing(16)
         self._class_count_labels: dict[str, QLabel] = {}
         self._class_count_badges: dict[str, StatusBadge] = {}
-
-        classes_card.body_layout.addWidget(self._class_cards_container)
-        layout.addWidget(classes_card)
+        layout.addWidget(self._class_cards_container)
 
         extract_card = create_card(
             title="YOLO + ByteTrack + MediaPipe Pose Extraction",
@@ -1754,56 +1715,57 @@ class MainWindow(QMainWindow):
             badge_variant="neutral",
         )
         form = QGridLayout()
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(12)
 
-        self.ds_video_edit = QLineEdit("", extract_card)
-        self.ds_video_edit.setPlaceholderText("Select a video file for single extraction or dancer detection...")
-        ds_vid_browse = QPushButton("Browse Video...", extract_card)
-        ds_vid_browse.setProperty("variant", "ghost")
+        self.ds_video_edit = LineEdit(extract_card)
+        self.ds_video_edit.setPlaceholderText("Select a video file for single extraction or dancer detection")
+        ds_vid_browse = TransparentPushButton(FluentIcon.VIDEO, "Browse Video", extract_card)
         ds_vid_browse.clicked.connect(self._browse_dataset_video)
 
-        self.ds_label_combo = QComboBox(extract_card)
+        self.ds_label_combo = ComboBox(extract_card)
         for cls_name in self._dance_classes:
-            self.ds_label_combo.addItem(self._display_label(cls_name), cls_name)
+            self.ds_label_combo.addItem(self._display_label(cls_name), userData=cls_name)
 
-        self.ds_batch_dir_edit = QLineEdit(str(self.raw_videos_dir), extract_card)
-        ds_batch_browse = QPushButton("Browse Folder...", extract_card)
-        ds_batch_browse.setProperty("variant", "ghost")
-        ds_batch_browse.clicked.connect(lambda: self._browse_directory(self.ds_batch_dir_edit, "Select Raw Videos Root"))
+        self.ds_batch_dir_edit = LineEdit(extract_card)
+        self.ds_batch_dir_edit.setText(str(self.raw_videos_dir))
+        ds_batch_browse = TransparentPushButton(FluentIcon.FOLDER, "Browse Folder", extract_card)
+        ds_batch_browse.clicked.connect(
+            lambda: self._browse_directory(self.ds_batch_dir_edit, "Select Raw Videos Root")
+        )
 
-        self.ds_mode_combo = QComboBox(extract_card)
-        self.ds_mode_combo.addItem("Single Dancer", TrackingMode.SINGLE_DANCER.value)
-        self.ds_mode_combo.addItem("Multi-Dancer Tracking", TrackingMode.MULTI_DANCER.value)
+        self.ds_mode_combo = ComboBox(extract_card)
+        self.ds_mode_combo.addItem("Single Dancer", userData=TrackingMode.SINGLE_DANCER.value)
+        self.ds_mode_combo.addItem("Multi-Dancer Tracking", userData=TrackingMode.MULTI_DANCER.value)
         self.ds_mode_combo.currentIndexChanged.connect(self._on_ds_mode_changed)
 
-        self.ds_track_id_spin = QSpinBox(extract_card)
+        self.ds_track_id_spin = SpinBox(extract_card)
         self.ds_track_id_spin.setRange(0, 999)
         self.ds_track_id_spin.setSpecialValueText("Auto")
         self.ds_track_id_spin.setEnabled(False)
 
-        self.ds_detected_combo = QComboBox(extract_card)
-        self.ds_detected_combo.addItem("Run 'Detect Dancers' first", None)
+        self.ds_detected_combo = ComboBox(extract_card)
+        self.ds_detected_combo.addItem("Run Detect Dancers first", userData=None)
         self.ds_detected_combo.currentIndexChanged.connect(self._on_detected_id_picked)
 
-        self.ds_overwrite_chk = QCheckBox("Overwrite existing CSV files", extract_card)
+        self.ds_overwrite_chk = CheckBox("Overwrite existing CSV files", extract_card)
         self.ds_overwrite_chk.setChecked(True)
 
-        form.addWidget(QLabel("Single Video:", extract_card), 0, 0)
+        form.addWidget(_body_label("Single Video", extract_card), 0, 0)
         form.addWidget(self.ds_video_edit, 0, 1, 1, 2)
         form.addWidget(ds_vid_browse, 0, 3)
 
-        form.addWidget(QLabel("Dance Label:", extract_card), 1, 0)
+        form.addWidget(_body_label("Dance Label", extract_card), 1, 0)
         form.addWidget(self.ds_label_combo, 1, 1)
-        form.addWidget(QLabel("Tracking Mode:", extract_card), 1, 2)
+        form.addWidget(_body_label("Tracking Mode", extract_card), 1, 2)
         form.addWidget(self.ds_mode_combo, 1, 3)
 
-        form.addWidget(QLabel("Target Track ID:", extract_card), 2, 0)
+        form.addWidget(_body_label("Target Track ID", extract_card), 2, 0)
         form.addWidget(self.ds_track_id_spin, 2, 1)
-        form.addWidget(QLabel("Detected Dancers:", extract_card), 2, 2)
+        form.addWidget(_body_label("Detected Dancers", extract_card), 2, 2)
         form.addWidget(self.ds_detected_combo, 2, 3)
 
-        form.addWidget(QLabel("Batch Root Folder:", extract_card), 3, 0)
+        form.addWidget(_body_label("Batch Root Folder", extract_card), 3, 0)
         form.addWidget(self.ds_batch_dir_edit, 3, 1, 1, 2)
         form.addWidget(ds_batch_browse, 3, 3)
         form.addWidget(self.ds_overwrite_chk, 4, 1, 1, 3)
@@ -1811,20 +1773,17 @@ class MainWindow(QMainWindow):
         extract_card.body_layout.addLayout(form)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
-        self.ds_detect_btn = QPushButton("Detect Dancers", extract_card)
-        self.ds_detect_btn.setProperty("variant", "secondary")
+        btn_row.setSpacing(8)
+        self.ds_detect_btn = PushButton(FluentIcon.PEOPLE, "Detect Dancers", extract_card)
         self.ds_detect_btn.clicked.connect(self._start_dancer_detection)
 
-        self.ds_extract_single_btn = QPushButton("Extract Single Video", extract_card)
+        self.ds_extract_single_btn = PrimaryPushButton(FluentIcon.PLAY, "Extract Single Video", extract_card)
         self.ds_extract_single_btn.clicked.connect(self._start_single_extraction)
 
-        self.ds_extract_batch_btn = QPushButton("Extract Batch Folder", extract_card)
-        self.ds_extract_batch_btn.setProperty("variant", "secondary")
+        self.ds_extract_batch_btn = PushButton(FluentIcon.FOLDER, "Extract Batch Folder", extract_card)
         self.ds_extract_batch_btn.clicked.connect(self._start_batch_extraction)
 
-        self.ds_cancel_btn = QPushButton("Cancel Extraction", extract_card)
-        self.ds_cancel_btn.setProperty("variant", "ghost")
+        self.ds_cancel_btn = TransparentPushButton(FluentIcon.CANCEL, "Cancel", extract_card)
         self.ds_cancel_btn.setEnabled(False)
         self.ds_cancel_btn.clicked.connect(self._cancel_extraction)
 
@@ -1836,20 +1795,26 @@ class MainWindow(QMainWindow):
         extract_card.body_layout.addLayout(btn_row)
 
         prog_row = QHBoxLayout()
-        prog_row.setSpacing(10)
-        self.ds_progress = QProgressBar(extract_card)
+        prog_row.setSpacing(12)
+        self.ds_progress = ProgressBar(extract_card)
         self.ds_progress.setRange(0, 100)
         self.ds_progress.setValue(0)
-        self.ds_status_label = QLabel("Idle — Select a video or batch folder to extract poses.", extract_card)
-        self.ds_status_label.setObjectName("MutedText")
+        self.ds_status_label = _muted_label(
+            "Idle — Select a video or batch folder to extract poses",
+            extract_card,
+        )
         prog_row.addWidget(self.ds_progress, 1)
         prog_row.addWidget(self.ds_status_label)
         extract_card.body_layout.addLayout(prog_row)
 
-        self.ds_preview_label = QLabel("Live dancer tracking & skeleton preview appears here during detection/extraction.", extract_card)
+        self.ds_preview_label = QLabel(
+            "Live dancer tracking and skeleton preview appears here during detection or extraction",
+            extract_card,
+        )
         self.ds_preview_label.setObjectName("StageSurface")
+        self.ds_preview_label.setStyleSheet(f"color: {Palette.TEXT_MUTED};")
         self.ds_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.ds_preview_label.setMinimumHeight(250)
+        self.ds_preview_label.setMinimumHeight(252)
         extract_card.body_layout.addWidget(self.ds_preview_label)
 
         layout.addWidget(extract_card)
@@ -1863,7 +1828,7 @@ class MainWindow(QMainWindow):
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 22, 24, 24)
+        layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
         layout.addWidget(
@@ -1880,57 +1845,79 @@ class MainWindow(QMainWindow):
             badge_variant="accent",
         )
         form = QGridLayout()
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(12)
 
-        self.settings_pose_task_edit = QLineEdit(str(self.models_dir / "pose_landmarker_heavy.task"), tools_card)
-        pose_browse = QPushButton("Browse...", tools_card)
-        pose_browse.setProperty("variant", "ghost")
-        pose_browse.clicked.connect(lambda: self._browse_open_file(self.settings_pose_task_edit, "Select MediaPipe Pose Task", "MediaPipe Task (*.task);;All Files (*)"))
+        self.settings_pose_task_edit = LineEdit(tools_card)
+        self.settings_pose_task_edit.setText(str(self.models_dir / "pose_landmarker_heavy.task"))
+        pose_browse = TransparentPushButton(FluentIcon.FOLDER, "Browse", tools_card)
+        pose_browse.clicked.connect(
+            lambda: self._browse_open_file(
+                self.settings_pose_task_edit,
+                "Select MediaPipe Pose Task",
+                "MediaPipe Task (*.task);;All Files (*)",
+            )
+        )
 
-        self.settings_lstm_ckpt_edit = QLineEdit(str(self.models_dir / "dance_lstm.pt"), tools_card)
-        ckpt_browse = QPushButton("Browse...", tools_card)
-        ckpt_browse.setProperty("variant", "ghost")
-        ckpt_browse.clicked.connect(lambda: self._browse_open_file(self.settings_lstm_ckpt_edit, "Select LSTM Checkpoint", "PyTorch Checkpoint (*.pt *.pth);;All Files (*)"))
+        self.settings_lstm_ckpt_edit = LineEdit(tools_card)
+        self.settings_lstm_ckpt_edit.setText(str(self.models_dir / "dance_lstm.pt"))
+        ckpt_browse = TransparentPushButton(FluentIcon.FOLDER, "Browse", tools_card)
+        ckpt_browse.clicked.connect(
+            lambda: self._browse_open_file(
+                self.settings_lstm_ckpt_edit,
+                "Select LSTM Checkpoint",
+                "PyTorch Checkpoint (*.pt *.pth);;All Files (*)",
+            )
+        )
 
         detected_blender = find_blender_executable()
-        self.settings_blender_edit = QLineEdit(str(detected_blender) if detected_blender else "", tools_card)
-        self.settings_blender_edit.setPlaceholderText("Auto-detect Blender 5.3.0 or browse to blender.exe...")
-        blender_browse = QPushButton("Browse...", tools_card)
-        blender_browse.setProperty("variant", "ghost")
-        blender_browse.clicked.connect(lambda: self._browse_open_file(self.settings_blender_edit, "Select Blender 5.3.0 Executable", "Executable (*.exe);;All Files (*)"))
+        self.settings_blender_edit = LineEdit(tools_card)
+        self.settings_blender_edit.setText(str(detected_blender) if detected_blender else "")
+        self.settings_blender_edit.setPlaceholderText("Auto-detect Blender 5.3.0 or browse to blender.exe")
+        blender_browse = TransparentPushButton(FluentIcon.FOLDER, "Browse", tools_card)
+        blender_browse.clicked.connect(
+            lambda: self._browse_open_file(
+                self.settings_blender_edit,
+                "Select Blender 5.3.0 Executable",
+                "Executable (*.exe);;All Files (*)",
+            )
+        )
 
-        self.settings_character_edit = QLineEdit("", tools_card)
+        self.settings_character_edit = LineEdit(tools_card)
         self.settings_character_edit.setPlaceholderText("Optional target character (.blend, .fbx, .glb, .gltf)")
-        char_browse = QPushButton("Browse...", tools_card)
-        char_browse.setProperty("variant", "ghost")
-        char_browse.clicked.connect(lambda: self._browse_open_file(self.settings_character_edit, "Select Target Character Rig", "3D Character (*.blend *.fbx *.glb *.gltf);;All Files (*)"))
+        char_browse = TransparentPushButton(FluentIcon.FOLDER, "Browse", tools_card)
+        char_browse.clicked.connect(
+            lambda: self._browse_open_file(
+                self.settings_character_edit,
+                "Select Target Character Rig",
+                "3D Character (*.blend *.fbx *.glb *.gltf);;All Files (*)",
+            )
+        )
 
-        form.addWidget(QLabel("MediaPipe Pose Task:", tools_card), 0, 0)
+        form.addWidget(_body_label("MediaPipe Pose Task", tools_card), 0, 0)
         form.addWidget(self.settings_pose_task_edit, 0, 1)
         form.addWidget(pose_browse, 0, 2)
 
-        form.addWidget(QLabel("LSTM Checkpoint (.pt):", tools_card), 1, 0)
+        form.addWidget(_body_label("LSTM Checkpoint (.pt)", tools_card), 1, 0)
         form.addWidget(self.settings_lstm_ckpt_edit, 1, 1)
         form.addWidget(ckpt_browse, 1, 2)
 
-        form.addWidget(QLabel("Blender 5.3.0 Executable:", tools_card), 2, 0)
+        form.addWidget(_body_label("Blender 5.3.0 Executable", tools_card), 2, 0)
         form.addWidget(self.settings_blender_edit, 2, 1)
         form.addWidget(blender_browse, 2, 2)
 
-        form.addWidget(QLabel("Target Character Asset:", tools_card), 3, 0)
+        form.addWidget(_body_label("Target Character Asset", tools_card), 3, 0)
         form.addWidget(self.settings_character_edit, 3, 1)
         form.addWidget(char_browse, 3, 2)
 
         tools_card.body_layout.addLayout(form)
 
         actions = QHBoxLayout()
-        actions.setSpacing(10)
-        apply_btn = QPushButton("Apply & Refresh Status", tools_card)
+        actions.setSpacing(8)
+        apply_btn = PrimaryPushButton(FluentIcon.COMPLETED, "Apply & Refresh Status", tools_card)
         apply_btn.clicked.connect(self._apply_settings)
 
-        auto_blender_btn = QPushButton("Auto-Detect Blender", tools_card)
-        auto_blender_btn.setProperty("variant", "ghost")
+        auto_blender_btn = TransparentPushButton(FluentIcon.SEARCH, "Auto-Detect Blender", tools_card)
         auto_blender_btn.clicked.connect(self._auto_detect_blender)
 
         actions.addWidget(apply_btn)
@@ -1941,11 +1928,15 @@ class MainWindow(QMainWindow):
 
         paths_card = create_card(
             title="Workspace Directories & Runtime",
-            subtitle="Verified directory roots and active 3D renderer status",
-            badge_text="Verified",
+            subtitle="Configured directory roots and 3D viewport status",
+            badge_text="Active",
             badge_variant="success",
         )
-        viewport_state = "Hardware Quick3D Active" if self.studio_workspace.viewer_3d.is_3d_ready() else "Fallback Mode"
+        viewport_state = (
+            "Hardware Quick3D Active"
+            if self.studio_workspace.viewer_3d.is_3d_ready()
+            else "Fallback Mode"
+        )
         self._add_bullet_rows(
             paths_card,
             (
@@ -1956,7 +1947,7 @@ class MainWindow(QMainWindow):
                 ("Processed Tensors", str(self.processed_tensors_dir)),
                 ("BVH Exports", str(self.bvh_exports_dir)),
                 ("3D Viewport Backend", viewport_state),
-                ("Target Blender / Unity", "Blender 5.3.0 (core/blender_retarget.py) • Unity 6.6 FBX/BVH"),
+                ("Blender / Unity", "Blender 5.3.0 (core/blender_retarget.py) • Unity 6.6 FBX/BVH"),
             ),
         )
         layout.addWidget(paths_card)
@@ -1965,23 +1956,23 @@ class MainWindow(QMainWindow):
 
     def _add_bullet_rows(
         self,
-        card: CardWidget,
+        card: QWidget,
         items: tuple[tuple[str, str], ...],
     ) -> None:
+        body = getattr(card, "body_layout", card.layout())
         for label_text, desc_text in items:
             row = QHBoxLayout()
             row.setContentsMargins(0, 2, 0, 2)
-            row.setSpacing(10)
-            key_label = QLabel(f"• {label_text}:", card)
-            key_label.setStyleSheet(f"color: {Palette.TEXT_PRIMARY}; font-weight: 600;")
-            key_label.setFixedWidth(210)
+            row.setSpacing(12)
+            key_label = _body_label(label_text, card)
+            key_label.setStyleSheet(f"color: {Palette.TEXT_PRIMARY}; font-weight: 500;")
+            key_label.setFixedWidth(180)
             row.addWidget(key_label, 0, Qt.AlignmentFlag.AlignTop)
 
-            val_label = QLabel(desc_text, card)
-            val_label.setObjectName("MutedText")
+            val_label = _muted_label(desc_text, card)
             val_label.setWordWrap(True)
             row.addWidget(val_label, 1)
-            card.body_layout.addLayout(row)
+            body.addLayout(row)
 
     # ------------------------------------------------------------------
     # Signal Wiring & Studio Handlers
@@ -2022,14 +2013,14 @@ class MainWindow(QMainWindow):
         self.studio_workspace.open_blender_btn.setEnabled(False)
         self.studio_workspace.progress_bar.setValue(0)
         self.studio_workspace.progress_label.setText(
-            f"Loaded '{path.name}' — Detect Dancers or click Run Analysis."
+            f"Loaded {path.name} — Detect Dancers or click Run Analysis"
         )
         self.pipeline_stepper.set_active_stage(0)
         self.log(f"Imported video for studio analysis: {path}", "INFO")
 
     def _on_studio_detect_dancers(self) -> None:
         if self._studio_video_path is None or not self._studio_video_path.is_file():
-            QMessageBox.warning(self, APP_NAME, "Please import a valid video file first.")
+            self._notify("No Video", "Import a valid video file first", "warning")
             return
         if self._studio_detection_worker is not None and self._studio_detection_worker.isRunning():
             return
@@ -2047,7 +2038,7 @@ class MainWindow(QMainWindow):
         worker.log_message.connect(self.log)
         worker.status_changed.connect(sw.progress_label.setText)
         worker.result_ready.connect(self._on_studio_detection_finished)
-        worker.error.connect(lambda msg: QMessageBox.critical(self, f"{APP_NAME} — Detection Error", msg))
+        worker.error.connect(lambda msg: self._notify("Detection Error", msg, "error"))
         worker.finished.connect(lambda: sw.detect_dancers_btn.setEnabled(self._studio_video_path is not None))
         self._studio_detection_worker = worker
         sw.detect_dancers_btn.setEnabled(False)
@@ -2062,11 +2053,11 @@ class MainWindow(QMainWindow):
 
         sw.detected_dancers_combo.blockSignals(True)
         sw.detected_dancers_combo.clear()
-        sw.detected_dancers_combo.addItem("Auto (Highest Conf)", None)
+        sw.detected_dancers_combo.addItem("Auto (Highest Conf)", userData=None)
         for person in tracked:
             sw.detected_dancers_combo.addItem(
                 f"Track ID #{person.track_id} ({person.confidence * 100:.0f}%)",
-                person.track_id,
+                userData=person.track_id,
             )
         if tracked:
             sw.detected_dancers_combo.setCurrentIndex(1)
@@ -2074,28 +2065,20 @@ class MainWindow(QMainWindow):
 
         if tracked:
             top_id = int(tracked[0].track_id)
-            if len(tracked) > 1:
-                multi_idx = sw.tracking_mode_combo.findData(TrackingMode.MULTI_DANCER.value)
-                if multi_idx >= 0:
-                    sw.tracking_mode_combo.setCurrentIndex(multi_idx)
-            if str(sw.tracking_mode_combo.currentData()) == TrackingMode.MULTI_DANCER.value:
-                sw.track_id_spin.setValue(top_id)
-            else:
-                # Default to Multi-Dancer lock when the user explicitly ran Detect Dancers.
-                multi_idx = sw.tracking_mode_combo.findData(TrackingMode.MULTI_DANCER.value)
-                if multi_idx >= 0:
-                    sw.tracking_mode_combo.setCurrentIndex(multi_idx)
-                sw.track_id_spin.setValue(top_id)
+            multi_idx = sw.tracking_mode_combo.findData(TrackingMode.MULTI_DANCER.value)
+            if multi_idx >= 0:
+                sw.tracking_mode_combo.setCurrentIndex(multi_idx)
+            sw.track_id_spin.setValue(top_id)
             sw.progress_label.setText(
-                f"Detected {len(tracked)} dancer(s) — Locked Track ID #{top_id} (15% padded crop)."
+                f"Detected {len(tracked)} dancer(s) — Locked Track ID #{top_id} (15% padded crop)"
             )
             self.pipeline_stepper.set_active_stage(1)
         else:
-            sw.progress_label.setText("No dancers detected on frame 0 — check video or use Single Dancer mode.")
+            sw.progress_label.setText("No dancers detected on frame 0 — check video or use Single Dancer mode")
 
     def _on_studio_run_analysis(self) -> None:
         if self._studio_video_path is None or not self._studio_video_path.is_file():
-            QMessageBox.warning(self, APP_NAME, "Please import a valid video file first.")
+            self._notify("No Video", "Import a valid video file first", "warning")
             return
         if self._studio_worker is not None and self._studio_worker.isRunning():
             return
@@ -2177,14 +2160,14 @@ class MainWindow(QMainWindow):
             self._current_dance_label = pred.predicted_label
             sw.set_classification_summary(
                 label_text=display_name,
-                badge_variant="success",
+                badge_variant="brass",
                 confidence_text=f"{pred.confidence * 100:.1f}%",
                 class_probabilities=pred.class_probabilities,
                 movement_tags=result.movement_tags,
                 label_names=merged_labels,
             )
             sw.progress_label.setText(
-                f"Detected {display_name} ({pred.confidence * 100:.1f}%) • "
+                f"Detected {display_name} ({pred.confidence * 100:.1f}%) — "
                 f"{result.detected_frames}/{result.total_frames} frames tracked"
             )
         else:
@@ -2199,19 +2182,19 @@ class MainWindow(QMainWindow):
                 label_names=self._label_names,
             )
             sw.progress_label.setText(
-                f"3D pose ready ({result.detected_frames}/{result.total_frames} frames). "
-                "Train LSTM model in 'Dance Analysis' for dance classification."
+                f"3D pose ready ({result.detected_frames}/{result.total_frames} frames) — "
+                "Train LSTM model in Dance Analysis to classify steps"
             )
 
         self.pipeline_stepper.set_active_stage(3)
 
     def _on_studio_analysis_cancelled(self) -> None:
-        self.studio_workspace.progress_label.setText("Studio analysis cancelled.")
+        self.studio_workspace.progress_label.setText("Studio analysis cancelled")
         self.log("Studio analysis cancelled by user.", "WARNING")
 
     def _on_studio_analysis_error(self, message: str) -> None:
         self.studio_workspace.progress_label.setText(f"Error: {message}")
-        QMessageBox.critical(self, f"{APP_NAME} — Analysis Error", message)
+        self._notify("Analysis Error", message, "error")
 
     def _on_studio_worker_cleanup(self) -> None:
         sw = self.studio_workspace
@@ -2299,7 +2282,7 @@ class MainWindow(QMainWindow):
                 prob_keys.append(norm_key)
             class_probs = {key: (1.0 if key == norm_key else 0.0) for key in prob_keys}
             badge_text = f"{display_name} (CSV)"
-            badge_variant = "success"
+            badge_variant = "brass"
         else:
             class_probs = {c: 0.0 for c in self._dance_classes}
             badge_text = "CSV Pose Replay"
@@ -2314,18 +2297,18 @@ class MainWindow(QMainWindow):
             label_names=self._label_names,
         )
         sw.progress_label.setText(
-            f"Loaded CSV '{result.csv_path.name}' • Label: {display_name} ({raw_label}) • "
-            f"{loaded.total_frames} frames ({loaded.detected_frames} detected) @ {loaded.fps:.1f} FPS"
+            f"Loaded CSV {result.csv_path.name} — Label: {display_name} ({raw_label}), "
+            f"{loaded.total_frames} frames ({loaded.detected_frames} detected) at {loaded.fps:.1f} FPS"
         )
         self.pipeline_stepper.set_active_stage(3)
 
     def _on_csv_load_cancelled(self) -> None:
-        self.studio_workspace.progress_label.setText("CSV load cancelled.")
+        self.studio_workspace.progress_label.setText("CSV load cancelled")
         self.log("CSV pose load cancelled by user.", "WARNING")
 
     def _on_csv_load_error(self, message: str) -> None:
-        self.studio_workspace.progress_label.setText(f"CSV Error: {message}")
-        QMessageBox.critical(self, f"{APP_NAME} — CSV Load Error", message)
+        self.studio_workspace.progress_label.setText(f"CSV error: {message}")
+        self._notify("CSV Load Error", message, "error")
 
     def _on_csv_worker_cleanup(self) -> None:
         sw = self.studio_workspace
@@ -2362,14 +2345,14 @@ class MainWindow(QMainWindow):
         top_conf = seq.confidence_scores.get(style_key, seq.confidence_scores.get(style, 0.92))
         sw.set_classification_summary(
             label_text=f"{display_name} (Demo)",
-            badge_variant="accent",
+            badge_variant="brass",
             confidence_text=f"{top_conf * 100:.1f}%",
             class_probabilities=seq.confidence_scores,
             movement_tags=seq.movement_tags,
             label_names=self._label_names,
         )
         sw.progress_bar.setValue(100)
-        sw.progress_label.setText(f"Playing synthetic {display_name} demo sequence in 3D.")
+        sw.progress_label.setText(f"Playing {display_name} demo sequence in 3D")
         self.pipeline_stepper.set_active_stage(3)
         self.log(f"Loaded synthetic 3D demo sequence: {display_name}", "INFO")
 
@@ -2401,11 +2384,10 @@ class MainWindow(QMainWindow):
     def _on_open_blender_clicked(self) -> None:
         blender_exe = self._resolved_blender_executable()
         if blender_exe is None:
-            QMessageBox.warning(
-                self,
-                f"{APP_NAME} — Blender Not Found",
-                "Could not locate Blender 5.3.0 executable.\n"
-                "Install Blender 5.3.0 or configure its path under the Settings tab.",
+            self._notify(
+                "Blender Not Found",
+                "Install Blender 5.3.0 or set blender.exe in Settings",
+                "warning",
             )
             return
 
@@ -2414,10 +2396,10 @@ class MainWindow(QMainWindow):
             return
 
         if not self._current_landmarks_3d:
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                "Import & analyze a video (or load a Demo 3D dance) first to generate motion for Blender.",
+            self._notify(
+                "No 3D Motion Loaded",
+                "Analyze a video, load a CSV, or preview a demo first",
+                "info",
             )
             return
 
@@ -2429,17 +2411,17 @@ class MainWindow(QMainWindow):
             return
         blender_exe = self._resolved_blender_executable()
         if blender_exe is None:
-            QMessageBox.warning(
-                self,
-                f"{APP_NAME} — Blender Not Found",
-                "Could not locate Blender 5.3.0 executable.\nConfigure its path in Settings first.",
+            self._notify(
+                "Blender Not Found",
+                "Configure Blender 5.3.0 executable in Settings first",
+                "warning",
             )
             return
         if self._last_bvh_path is None or not self._last_bvh_path.is_file():
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                "Export a .BVH file first (or analyze a video and click Export Current Sequence (.BVH)).",
+            self._notify(
+                "BVH Required",
+                "Export a .BVH file first before baking Unity FBX",
+                "info",
             )
             return
 
@@ -2464,23 +2446,23 @@ class MainWindow(QMainWindow):
         worker = BlenderExportWorker(cfg, parent=self)
         worker.log_message.connect(self.log)
         worker.status_changed.connect(self.export_3d_status.setText)
-        worker.result_ready.connect(
-            lambda path: self.export_3d_status.setText(f"Unity 6.6 FBX exported: {path}")
-        )
-        worker.error.connect(
-            lambda msg: QMessageBox.critical(self, f"{APP_NAME} — Unity FBX Export Error", msg)
-        )
+        worker.result_ready.connect(self._on_unity_fbx_exported)
+        worker.error.connect(lambda msg: self._notify("Unity FBX Export Error", msg, "error"))
         worker.finished.connect(lambda: self.page_export_fbx_btn.setEnabled(True))
         self._blender_worker = worker
         self.page_export_fbx_btn.setEnabled(False)
         worker.start()
 
+    def _on_unity_fbx_exported(self, path: Path) -> None:
+        self.export_3d_status.setText(f"Unity 6.6 FBX exported: {path}")
+        self._notify("Unity FBX Exported", Path(path).name, "success")
+
     def _start_bvh_export(self) -> None:
         if not self._current_landmarks_3d:
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                "No 3D motion sequence is loaded. Analyze a video or click 'Preview Demo 3D' first.",
+            self._notify(
+                "No 3D Motion",
+                "Analyze a video, load a CSV, or click Preview Demo 3D first",
+                "info",
             )
             return
         if self._bvh_worker is not None and self._bvh_worker.isRunning():
@@ -2498,7 +2480,7 @@ class MainWindow(QMainWindow):
         worker.log_message.connect(self.log)
         worker.progress.connect(self._on_bvh_progress)
         worker.result_ready.connect(self._on_bvh_exported)
-        worker.error.connect(lambda msg: QMessageBox.critical(self, f"{APP_NAME} — BVH Export Error", msg))
+        worker.error.connect(lambda msg: self._notify("BVH Export Error", msg, "error"))
         worker.finished.connect(self._on_bvh_cleanup)
 
         self._bvh_worker = worker
@@ -2516,6 +2498,7 @@ class MainWindow(QMainWindow):
         self.last_bvh_edit.setText(str(self._last_bvh_path))
         self.export_3d_status.setText(f"BVH exported -> {self._last_bvh_path}")
         self.studio_workspace.progress_label.setText(f"BVH exported: {self._last_bvh_path.name}")
+        self._notify("BVH Exported", self._last_bvh_path.name, "success")
 
         if self._pending_blender_after_bvh:
             self._pending_blender_after_bvh = False
@@ -2541,9 +2524,10 @@ class MainWindow(QMainWindow):
             launch_blender_retarget(cfg)
             self.log(f"Launched Blender 5.3.0 with {bvh_path.name} (non-blocking).", "SUCCESS")
             self.export_3d_status.setText(f"Launched Blender 5.3.0 -> {bvh_path.name}")
+            self._notify("Blender 5.3.0 Launched", bvh_path.name, "success")
         except Exception as exc:
             self.log(f"Failed to launch Blender: {exc}", "ERROR")
-            QMessageBox.critical(self, f"{APP_NAME} — Blender Launch Error", str(exc))
+            self._notify("Blender Launch Error", str(exc), "error")
 
     # ------------------------------------------------------------------
     # Dataset & Dancer Detection Handlers
@@ -2556,7 +2540,9 @@ class MainWindow(QMainWindow):
     def _on_detected_id_picked(self) -> None:
         picked = self.ds_detected_combo.currentData()
         if picked is not None:
-            self.ds_mode_combo.setCurrentIndex(1)
+            multi_idx = self.ds_mode_combo.findData(TrackingMode.MULTI_DANCER.value)
+            if multi_idx >= 0:
+                self.ds_mode_combo.setCurrentIndex(multi_idx)
             self.ds_track_id_spin.setValue(int(picked))
 
     def _browse_dataset_video(self) -> None:
@@ -2591,7 +2577,7 @@ class MainWindow(QMainWindow):
     def _start_dancer_detection(self) -> None:
         video_text = self.ds_video_edit.text().strip()
         if not video_text or not Path(video_text).is_file():
-            QMessageBox.warning(self, APP_NAME, "Select an existing video file in 'Single Video' first.")
+            self._notify("No Video Selected", "Select an existing video file first", "warning")
             return
         if self._detection_worker is not None and self._detection_worker.isRunning():
             return
@@ -2601,7 +2587,7 @@ class MainWindow(QMainWindow):
         worker.log_message.connect(self.log)
         worker.status_changed.connect(self.ds_status_label.setText)
         worker.result_ready.connect(self._on_dancer_detection_finished)
-        worker.error.connect(lambda msg: QMessageBox.critical(self, f"{APP_NAME} — Detection Error", msg))
+        worker.error.connect(lambda msg: self._notify("Detection Error", msg, "error"))
         worker.finished.connect(lambda: self.ds_detect_btn.setEnabled(True))
         self._detection_worker = worker
         self.ds_detect_btn.setEnabled(False)
@@ -2615,27 +2601,29 @@ class MainWindow(QMainWindow):
 
         self.ds_detected_combo.blockSignals(True)
         self.ds_detected_combo.clear()
-        self.ds_detected_combo.addItem("Auto (Highest Conf)", None)
+        self.ds_detected_combo.addItem("Auto (Highest Conf)", userData=None)
         for person in tracked:
             self.ds_detected_combo.addItem(
                 f"Track ID #{person.track_id} ({person.confidence * 100:.0f}%)",
-                person.track_id,
+                userData=person.track_id,
             )
         if tracked:
             self.ds_detected_combo.setCurrentIndex(1)
         self.ds_detected_combo.blockSignals(False)
 
         if tracked:
-            self.ds_mode_combo.setCurrentIndex(1)
+            multi_idx = self.ds_mode_combo.findData(TrackingMode.MULTI_DANCER.value)
+            if multi_idx >= 0:
+                self.ds_mode_combo.setCurrentIndex(multi_idx)
             self.ds_track_id_spin.setValue(tracked[0].track_id)
-            self.ds_status_label.setText(f"Detected {len(tracked)} dancer(s). Selected Track ID #{tracked[0].track_id}.")
+            self.ds_status_label.setText(f"Detected {len(tracked)} dancer(s) — Track ID #{tracked[0].track_id} selected")
         else:
-            self.ds_status_label.setText("No dancers detected on frame 0.")
+            self.ds_status_label.setText("No dancers detected on frame 0")
 
     def _start_single_extraction(self) -> None:
         video_text = self.ds_video_edit.text().strip()
         if not video_text or not Path(video_text).is_file():
-            QMessageBox.warning(self, APP_NAME, "Select a valid video file first.")
+            self._notify("Invalid Video", "Select a valid video file first", "warning")
             return
         if self._extraction_worker is not None and self._extraction_worker.isRunning():
             return
@@ -2643,10 +2631,10 @@ class MainWindow(QMainWindow):
         video_path = Path(video_text)
         raw_label = self.ds_label_combo.currentData()
         if not raw_label:
-            QMessageBox.warning(
-                self,
-                APP_NAME,
-                f"No dance categories found under {self.raw_videos_dir}.\nCreate at least one subfolder first.",
+            self._notify(
+                "No Categories Found",
+                f"Create at least one dance folder under {self.raw_videos_dir}",
+                "warning",
             )
             return
         label = str(raw_label)
@@ -2665,7 +2653,7 @@ class MainWindow(QMainWindow):
     def _start_batch_extraction(self) -> None:
         batch_dir = Path(self.ds_batch_dir_edit.text().strip() or str(self.raw_videos_dir))
         if not batch_dir.is_dir():
-            QMessageBox.warning(self, APP_NAME, f"Batch folder not found:\n{batch_dir}")
+            self._notify("Batch Folder Missing", str(batch_dir), "warning")
             return
         if self._extraction_worker is not None and self._extraction_worker.isRunning():
             return
@@ -2685,8 +2673,8 @@ class MainWindow(QMainWindow):
         worker.preview_frame.connect(self._set_dataset_preview_qimage)
         worker.log_message.connect(self.log)
         worker.result_ready.connect(self._on_extraction_finished)
-        worker.cancelled.connect(lambda: self.ds_status_label.setText("Extraction cancelled."))
-        worker.error.connect(lambda msg: QMessageBox.critical(self, f"{APP_NAME} — Extraction Error", msg))
+        worker.cancelled.connect(lambda: self.ds_status_label.setText("Extraction cancelled"))
+        worker.error.connect(lambda msg: self._notify("Extraction Error", msg, "error"))
         worker.finished.connect(self._on_extraction_cleanup)
 
         self._extraction_worker = worker
@@ -2707,11 +2695,13 @@ class MainWindow(QMainWindow):
     def _on_extraction_finished(self, payload: ExtractionResult | list[ExtractionResult]) -> None:
         self.refresh_dataset_counts()
         if isinstance(payload, list):
-            self.ds_status_label.setText(f"Batch complete: {len(payload)} video CSV(s) written.")
+            msg = f"Batch complete: {len(payload)} video CSV(s) written"
+            self.ds_status_label.setText(msg)
+            self._notify("Batch Extraction Complete", msg, "success")
         else:
-            self.ds_status_label.setText(
-                f"Done: {payload.extracted_frames}/{payload.total_frames} frames -> {payload.output_csv_path.name}"
-            )
+            msg = f"{payload.extracted_frames}/{payload.total_frames} frames -> {payload.output_csv_path.name}"
+            self.ds_status_label.setText(f"Done: {msg}")
+            self._notify("Pose Extraction Complete", msg, "success")
 
     def _on_extraction_cleanup(self) -> None:
         self.ds_extract_single_btn.setEnabled(True)
@@ -2739,7 +2729,7 @@ class MainWindow(QMainWindow):
 
         csv_dir = Path(self.train_csv_dir_edit.text().strip() or str(self.extracted_csv_dir))
         if not csv_dir.is_dir():
-            QMessageBox.warning(self, APP_NAME, f"Extracted CSV directory not found:\n{csv_dir}")
+            self._notify("CSV Folder Missing", str(csv_dir), "warning")
             return
 
         ckpt_path = Path(self.train_ckpt_edit.text().strip() or str(self.models_dir / "dance_lstm.pt"))
@@ -2771,8 +2761,8 @@ class MainWindow(QMainWindow):
         worker.epoch_metrics.connect(self._on_epoch_metrics)
         worker.log_message.connect(self.log)
         worker.result_ready.connect(self._on_training_finished)
-        worker.cancelled.connect(lambda: self.train_status_label.setText("Training cancelled."))
-        worker.error.connect(lambda msg: QMessageBox.critical(self, f"{APP_NAME} — Training Error", msg))
+        worker.cancelled.connect(lambda: self.train_status_label.setText("Training cancelled"))
+        worker.error.connect(lambda msg: self._notify("Training Error", msg, "error"))
         worker.finished.connect(self._on_training_cleanup)
 
         self._training_worker = worker
@@ -2799,8 +2789,8 @@ class MainWindow(QMainWindow):
         val_acc: float,
     ) -> None:
         self.metrics_summary_label.setText(
-            f"Epoch: {epoch}/{total_epochs}  |  Train Acc: {train_acc * 100:.1f}%  |  "
-            f"Val Acc: {val_acc * 100:.1f}%  |  Val Loss: {val_loss:.4f}"
+            f"Epoch {epoch}/{total_epochs} | Train Acc {train_acc * 100:.1f}% | "
+            f"Val Acc {val_acc * 100:.1f}% | Val Loss {val_loss:.4f}"
         )
         row = self.epoch_table.rowCount()
         self.epoch_table.insertRow(row)
@@ -2821,7 +2811,7 @@ class MainWindow(QMainWindow):
         report: EvaluationReport = payload["report"]
         self.train_progress.setValue(100)
         self.train_status_label.setText(
-            f"Finished! Best Val Acc: {report.accuracy * 100:.2f}% | Checkpoint: {report.checkpoint_path}"
+            f"Finished — Best Val Acc: {report.accuracy * 100:.2f}% | Checkpoint: {report.checkpoint_path}"
         )
         merged_labels = {**self._label_names, **(report.label_names or {})}
         self._configure_confusion_matrix(report.class_names, merged_labels)
@@ -2834,9 +2824,14 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(str(val))
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if r == c:
-                    item.setBackground(QColor(16, 185, 129, 55))
+                    item.setBackground(QColor(94, 158, 117, 65))
                 self.confusion_table.setItem(r, c, item)
         self.refresh_status_badges()
+        self._notify(
+            "LSTM Training Complete",
+            f"Best Val Acc: {report.accuracy * 100:.1f}% -> {report.checkpoint_path.name}",
+            "success",
+        )
 
     def _on_training_cleanup(self) -> None:
         self.train_start_btn.setEnabled(True)
@@ -2852,7 +2847,7 @@ class MainWindow(QMainWindow):
             noun = "Class" if n == 1 else "Classes"
             self.cm_badge.set_status(
                 f"{n} {noun}",
-                variant="crimson" if n > 0 else "neutral",
+                variant="brass" if n > 0 else "neutral",
             )
         self.confusion_table.clearContents()
         self.confusion_table.setRowCount(n)
@@ -2909,11 +2904,12 @@ class MainWindow(QMainWindow):
                 self.custom_mesh_label.setText(f"Viewport Mesh: {char_path.name}")
         self.refresh_status_badges()
         blender_exe = self._resolved_blender_executable()
-        self.log(
-            f"Settings applied (pose={self._pose_task_path().name}, ckpt={self._checkpoint_path().name}, "
-            f"blender={'found' if blender_exe else 'not found'}).",
-            "SUCCESS",
+        msg = (
+            f"pose={self._pose_task_path().name}, ckpt={self._checkpoint_path().name}, "
+            f"blender={'found' if blender_exe else 'not found'}"
         )
+        self.log(f"Settings applied ({msg}).", "SUCCESS")
+        self._notify("Settings Applied", msg, "success")
 
     def _on_load_custom_mesh_clicked(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -2929,6 +2925,7 @@ class MainWindow(QMainWindow):
             self.custom_mesh_label.setText(f"Viewport Mesh: {mesh_path.name}")
             self.settings_character_edit.setText(str(mesh_path))
             self.log(f"Loaded custom 3D viewport mesh: {mesh_path}", "SUCCESS")
+            self._notify("Custom 3D Mesh Loaded", mesh_path.name, "success")
 
     def _on_reset_custom_mesh_clicked(self) -> None:
         self.studio_workspace.viewer_3d.set_custom_mesh_path(None)
@@ -2937,19 +2934,20 @@ class MainWindow(QMainWindow):
         if current_char is not None and current_char.suffix.lower() in {".glb", ".gltf", ".mesh"}:
             self.settings_character_edit.clear()
         self.log("Reset 3D viewport to built-in Moroccan dancer rig.", "INFO")
+        self._notify("3D Viewport Reset", "Restored built-in Moroccan dancer rig", "info")
 
     def _auto_detect_blender(self) -> None:
         found = find_blender_executable()
         if found is not None:
             self.settings_blender_edit.setText(str(found))
             self.log(f"Detected Blender executable: {found}", "SUCCESS")
+            self._notify("Blender Detected", str(found), "success")
         else:
             self.log("Blender executable could not be auto-detected on this system.", "WARNING")
-            QMessageBox.warning(
-                self,
-                APP_NAME,
-                "Blender 5.3.0 was not found in standard installation paths.\n"
-                "Use Browse... to select blender.exe manually.",
+            self._notify(
+                "Blender Not Found",
+                "Use Browse to select blender.exe manually",
+                "warning",
             )
 
     def _browse_directory(self, line_edit: QLineEdit, title: str) -> None:
@@ -2975,8 +2973,9 @@ class MainWindow(QMainWindow):
 
     def _sync_3d_model_camera_buttons(self, preset_key: str) -> None:
         for key, btn in self._model_camera_buttons.items():
-            btn.setProperty("active", key == preset_key)
-            repolish(btn)
+            btn.blockSignals(True)
+            btn.setChecked(key == preset_key)
+            btn.blockSignals(False)
 
     def _sync_3d_model_smoothing_slider(self, percent: int) -> None:
         self.model_smoothing_label.setText(f"{percent}%")
@@ -2992,7 +2991,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_classes_card_badge", None) is not None:
             noun = "Class" if len(self._dance_classes) == 1 else "Classes"
             self._classes_card_badge.set_status(
-                f"{len(self._dance_classes)} Dance {noun}",
+                f"{len(self._dance_classes)} {noun}",
                 variant="accent" if self._dance_classes else "warning",
             )
 
@@ -3005,12 +3004,11 @@ class MainWindow(QMainWindow):
         self._class_count_badges.clear()
 
         if not self._dance_classes:
-            empty_notice = QLabel(
+            empty_notice = _muted_label(
                 f"No dance category subfolders found under {self.raw_videos_dir}. "
-                "Create subfolders (e.g. ahidous/, gnawa/, reggada/, marakchiya/) and click Refresh Counts.",
+                "Create subfolders (ahidous/, gnawa/, reggada/, marakchiya/) and click Refresh Counts.",
                 self._class_cards_container,
             )
-            empty_notice.setObjectName("MutedText")
             empty_notice.setWordWrap(True)
             self._class_cards_grid.addWidget(empty_notice, 0, 0)
         else:
@@ -3020,17 +3018,17 @@ class MainWindow(QMainWindow):
                 count = count_videos_in_folder(folder_path)
                 subcard = create_card(
                     title=display_name,
-                    subtitle=f"{folder_path.name}/  •  key: {dance_key}",
+                    subtitle=f"{folder_path.name}/ | key: {dance_key}",
                     badge_text="Ready" if count > 0 else "Empty",
                     badge_variant="success" if count > 0 else "neutral",
+                    parent=self._class_cards_container,
                 )
                 row_layout = QHBoxLayout()
                 row_layout.setContentsMargins(0, 0, 0, 0)
                 row_layout.setSpacing(8)
                 value_label = QLabel(f"{count} videos", subcard)
                 value_label.setObjectName("MetricValue")
-                edit_btn = QPushButton("Edit Label", subcard)
-                edit_btn.setProperty("variant", "ghost")
+                edit_btn = TransparentPushButton(FluentIcon.EDIT, "Edit Label", subcard)
                 edit_btn.setToolTip(f"Customize display name for '{dance_key}' in labels.json")
                 edit_btn.clicked.connect(
                     lambda _checked=False, key=dance_key: self._edit_category_display_label(key)
@@ -3058,13 +3056,13 @@ class MainWindow(QMainWindow):
         self.ds_label_combo.clear()
         if self._dance_classes:
             for dance_key in self._dance_classes:
-                self.ds_label_combo.addItem(self._display_label(dance_key), dance_key)
+                self.ds_label_combo.addItem(self._display_label(dance_key), userData=dance_key)
             if prev_selected is not None:
                 restore_idx = self.ds_label_combo.findData(prev_selected)
                 if restore_idx >= 0:
                     self.ds_label_combo.setCurrentIndex(restore_idx)
         else:
-            self.ds_label_combo.addItem("No categories found", None)
+            self.ds_label_combo.addItem("No categories found", userData=None)
         self.ds_label_combo.blockSignals(False)
 
         self.studio_workspace.set_dance_catalog(self._dance_classes, self._label_names)
@@ -3107,6 +3105,7 @@ class MainWindow(QMainWindow):
             f"Updated display label for '{class_key}' -> '{resolved}' ({labels_file}).",
             "SUCCESS",
         )
+        self._notify("Category Label Saved", f"{class_key} -> {resolved}", "success")
         self.refresh_dataset_counts()
 
     def _toggle_logs_from_sidebar(self) -> None:
@@ -3117,31 +3116,13 @@ class MainWindow(QMainWindow):
         self.log(f"Selected pipeline stage: {PIPELINE_STAGES[stage_idx]}", "INFO")
 
     def switch_section(self, index: int) -> None:
-        """Switch active stacked page and update sidebar/breadcrumb indicators."""
-        if not 0 <= index < len(NAV_SECTIONS):
+        """Switch active Fluent sub-interface cleanly."""
+        if not 0 <= index < len(self._pages):
             return
-        self.page_stack.setCurrentIndex(index)
-        self.header_breadcrumb.setText(NAV_SECTIONS[index].subtitle)
-        for idx, btn in enumerate(self.nav_buttons):
-            is_active = idx == index
-            btn.setChecked(is_active)
-            btn.setProperty("active", is_active)
-            repolish(btn)
-
-    def set_page_widget(self, index: int, widget: QWidget) -> None:
-        """Replace a stacked page widget cleanly."""
-        if not 0 <= index < self.page_stack.count():
-            raise IndexError(f"Page index out of range: {index}")
-        old_widget = self.page_stack.widget(index)
-        self.page_stack.insertWidget(index, widget)
-        self.page_stack.removeWidget(old_widget)
-        if old_widget is not None:
-            old_widget.deleteLater()
-        if self.page_stack.currentIndex() == index:
-            self.page_stack.setCurrentWidget(widget)
+        self.switchTo(self._pages[index])
 
     def refresh_status_badges(self) -> None:
-        """Refresh top bar compute device, LSTM checkpoint, and pose model badges."""
+        """Refresh pipeline header compute device, LSTM checkpoint, and pose model badges."""
         device_text, device_variant = detect_compute_device()
         self.device_badge.set_status(device_text, variant=device_variant)
 
@@ -3159,7 +3140,7 @@ class MainWindow(QMainWindow):
         device_text, _ = detect_compute_device()
         model_text, _ = detect_model_status(self.models_dir, self._checkpoint_path())
         is_3d = self.studio_workspace.viewer_3d.is_3d_ready()
-        self.log(f"{APP_NAME} full 3-stage pipeline GUI initialized.", "SUCCESS")
+        self.log(f"{APP_NAME} Moroccan Dark Studio UI initialized.", "SUCCESS")
         self.log(f"Workspace root: {self.workspace_root}", "INFO")
         self.log(f"Compute runtime: {device_text} | Model: {model_text} | Quick3D ready: {is_3d}", "INFO")
 

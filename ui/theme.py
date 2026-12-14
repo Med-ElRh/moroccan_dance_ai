@@ -1,11 +1,12 @@
-"""Centralized dark studio QSS theme, palette constants, and reusable UI helpers."""
+"""Moroccan Dark Studio Fluent theme tokens, Khatam motif helpers, and scoped studio widgets."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -14,33 +15,35 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import SimpleCardWidget, Theme, setTheme, setThemeColor
 
 
 @dataclass(frozen=True)
 class Palette:
-    """Dark studio color palette for Moroccan Dance AI."""
+    """Moroccan Dark Studio color tokens (warm obsidian + Marrakech terracotta + muted brass)."""
 
-    BG_APP: str = "#0F1117"
-    BG_SURFACE: str = "#171A23"
-    BORDER: str = "#232836"
-    ACCENT: str = "#7C5CFF"
-    SUCCESS: str = "#10B981"
-    WARNING: str = "#F59E0B"
-    ERROR: str = "#EF4444"
+    BG_APP: str = "#141210"
+    BG_SURFACE: str = "#1D1A17"
+    BORDER: str = "#2E2924"
+    ACCENT: str = "#C85D3B"
+    BRASS: str = "#C8A45D"
+    SUCCESS: str = "#5E9E75"
+    WARNING: str = "#C8A45D"
+    ERROR: str = "#C95A52"
 
     # Supporting surface & typography tokens
-    BG_INPUT: str = "#12151E"
-    BG_HOVER: str = "#1E2230"
-    BG_STAGE: str = "#0B0D12"
-    ACCENT_HOVER: str = "#8F73FF"
-    ACCENT_PRESSED: str = "#6845F0"
-    CRIMSON: str = "#9B1C31"
-    CRIMSON_HOVER: str = "#B5243D"
-    CRIMSON_SOFT: str = "#2A161D"
-    GOLD: str = "#D4AF37"
-    TEXT_PRIMARY: str = "#F3F4F6"
-    TEXT_SECONDARY: str = "#9CA3AF"
-    TEXT_MUTED: str = "#6B7280"
+    BG_INPUT: str = "#181512"
+    BG_HOVER: str = "#26221E"
+    BG_STAGE: str = "#100E0C"
+    ACCENT_HOVER: str = "#D46D4C"
+    ACCENT_PRESSED: str = "#B24E2E"
+    CRIMSON: str = "#9B3D2E"
+    CRIMSON_HOVER: str = "#B24938"
+    CRIMSON_SOFT: str = "#261B17"
+    GOLD: str = "#C8A45D"
+    TEXT_PRIMARY: str = "#F3EFEA"
+    TEXT_SECONDARY: str = "#C7BFB6"
+    TEXT_MUTED: str = "#9E958C"
 
 
 PALETTE: dict[str, str] = {
@@ -48,6 +51,7 @@ PALETTE: dict[str, str] = {
     "BG_SURFACE": Palette.BG_SURFACE,
     "BORDER": Palette.BORDER,
     "ACCENT": Palette.ACCENT,
+    "BRASS": Palette.BRASS,
     "SUCCESS": Palette.SUCCESS,
     "WARNING": Palette.WARNING,
     "ERROR": Palette.ERROR,
@@ -65,40 +69,86 @@ PALETTE: dict[str, str] = {
     "TEXT_MUTED": Palette.TEXT_MUTED,
 }
 
-VALID_BADGE_VARIANTS = frozenset({"accent", "success", "warning", "error", "neutral", "crimson"})
+VALID_BADGE_VARIANTS = frozenset(
+    {"accent", "brass", "success", "warning", "error", "neutral", "crimson"}
+)
+
+
+def paint_khatam_star(
+    painter: QPainter,
+    cx: float,
+    cy: float,
+    radius: float,
+    color: str | QColor = Palette.ACCENT,
+    stroke_width: float = 1.5,
+) -> None:
+    """Draw a minimal crisp 8-pointed Moroccan Khatam geometric star (two rotated squares)."""
+    if radius <= 1.0:
+        return
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color), float(stroke_width))
+    pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    half = float(radius) / math.sqrt(2.0)
+
+    # First axis-aligned square (corners at 45, 135, 225, 315 deg)
+    square_a = QPainterPath()
+    square_a.moveTo(QPointF(cx - half, cy - half))
+    square_a.lineTo(QPointF(cx + half, cy - half))
+    square_a.lineTo(QPointF(cx + half, cy + half))
+    square_a.lineTo(QPointF(cx - half, cy + half))
+    square_a.closeSubpath()
+    painter.drawPath(square_a)
+
+    # Second 45-degree rotated square (corners at 0, 90, 180, 270 deg)
+    r = float(radius)
+    square_b = QPainterPath()
+    square_b.moveTo(QPointF(cx, cy - r))
+    square_b.lineTo(QPointF(cx + r, cy))
+    square_b.lineTo(QPointF(cx, cy + r))
+    square_b.lineTo(QPointF(cx - r, cy))
+    square_b.closeSubpath()
+    painter.drawPath(square_b)
+    painter.restore()
+
+
+def create_khatam_icon(
+    color: str = Palette.ACCENT,
+    size: int = 24,
+    stroke_width: float = 1.5,
+) -> QIcon:
+    """Render a flat 8-pointed Khatam icon for window chrome."""
+    px_size = max(16, int(size))
+    pixmap = QPixmap(px_size, px_size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    paint_khatam_star(
+        painter,
+        cx=px_size / 2.0,
+        cy=px_size / 2.0,
+        radius=(px_size * 0.5) - 3.0,
+        color=color,
+        stroke_width=stroke_width,
+    )
+    painter.end()
+    return QIcon(pixmap)
 
 
 def get_stylesheet() -> str:
-    """Return the complete dark studio QSS stylesheet."""
+    """Return scoped Moroccan Dark Studio QSS rules that never override native Fluent controls."""
     p = Palette
     return f"""
-    /* ===== Base & Containers ===== */
-    QMainWindow {{
-        background-color: {p.BG_APP};
+    /* ===== Safe Fallback for Plain QLabels ===== */
+    QLabel {{
         color: {p.TEXT_PRIMARY};
-    }}
-
-    QWidget {{
         background-color: transparent;
-        color: {p.TEXT_PRIMARY};
-        font-family: "Segoe UI", "Inter", sans-serif;
-        font-size: 13px;
     }}
 
-    QScrollArea,
-    QScrollArea > QWidget > QWidget {{
-        background-color: transparent;
-        border: none;
-    }}
-
-    QToolTip {{
-        background-color: {p.BG_SURFACE};
-        color: {p.TEXT_PRIMARY};
-        border: 1px solid {p.BORDER};
-        border-radius: 6px;
-        padding: 6px 10px;
-    }}
-
+    /* ===== Custom Dividers & Stage Surfaces ===== */
     QFrame#HorizontalDivider {{
         background-color: {p.BORDER};
         min-height: 1px;
@@ -106,107 +156,32 @@ def get_stylesheet() -> str:
         border: none;
     }}
 
-    /* ===== Sidebar Navigation ===== */
-    QFrame#Sidebar {{
-        background-color: {p.BG_SURFACE};
-        border-right: 1px solid {p.BORDER};
+    QFrame#StageSurface {{
+        background-color: {p.BG_STAGE};
+        border: 1px solid {p.BORDER};
+        border-radius: 8px;
     }}
 
-    QFrame#BrandBadge {{
-        background-color: rgba(124, 92, 255, 0.16);
-        border: 1px solid rgba(124, 92, 255, 0.45);
-        border-radius: 10px;
-    }}
-
-    QLabel#BrandIconLabel {{
-        color: {p.ACCENT};
-        font-size: 15px;
-        font-weight: 700;
-    }}
-
-    QLabel#BrandTitle {{
-        color: {p.TEXT_PRIMARY};
-        font-size: 15px;
-        font-weight: 700;
-        letter-spacing: 0.2px;
-    }}
-
-    QLabel#BrandSubtitle {{
-        color: {p.TEXT_SECONDARY};
-        font-size: 11px;
-        font-weight: 500;
-    }}
-
-    QLabel#SidebarSectionLabel {{
-        color: {p.TEXT_MUTED};
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 1px;
-        padding: 8px 12px 4px 12px;
-    }}
-
-    QPushButton#SidebarNavButton {{
-        background-color: transparent;
-        color: {p.TEXT_SECONDARY};
-        border: none;
-        border-left: 3px solid transparent;
-        border-radius: 0px;
-        text-align: left;
-        padding: 12px 16px;
-        font-size: 13px;
-        font-weight: 600;
-    }}
-
-    QPushButton#SidebarNavButton:hover {{
-        background-color: {p.BG_HOVER};
-        color: {p.TEXT_PRIMARY};
-    }}
-
-    QPushButton#SidebarNavButton[active="true"] {{
-        background-color: rgba(124, 92, 255, 0.14);
-        color: {p.TEXT_PRIMARY};
-        border-left: 3px solid {p.ACCENT};
-    }}
-
-    QLabel#SidebarFooterVersion {{
-        color: {p.TEXT_MUTED};
-        font-size: 11px;
-    }}
-
-    /* ===== Top Header Bar ===== */
-    QFrame#TopBar {{
-        background-color: {p.BG_SURFACE};
+    QFrame#PipelineStepper {{
+        background-color: {p.BG_INPUT};
         border-bottom: 1px solid {p.BORDER};
     }}
 
-    QLabel#HeaderTitle {{
-        color: {p.TEXT_PRIMARY};
-        font-size: 16px;
-        font-weight: 700;
+    QSplitter::handle {{
+        background-color: {p.BORDER};
     }}
 
-    QLabel#HeaderBreadcrumb {{
-        color: {p.TEXT_SECONDARY};
-        font-size: 12px;
-        font-weight: 500;
-    }}
-
-    /* ===== Section Headers & Cards ===== */
+    /* ===== Typography Hierarchy (Weights 400-600 Only) ===== */
     QLabel#SectionTitle {{
         color: {p.TEXT_PRIMARY};
         font-size: 18px;
-        font-weight: 700;
+        font-weight: 600;
     }}
 
     QLabel#SectionSubtitle {{
         color: {p.TEXT_SECONDARY};
         font-size: 13px;
-    }}
-
-    QFrame[card="true"] {{
-        background-color: {p.BG_SURFACE};
-        border: 1px solid {p.BORDER};
-        border-radius: 10px;
+        font-weight: 400;
     }}
 
     QLabel#CardTitle {{
@@ -216,129 +191,161 @@ def get_stylesheet() -> str:
     }}
 
     QLabel#CardSubtitle {{
-        color: {p.TEXT_SECONDARY};
+        color: {p.TEXT_MUTED};
         font-size: 12px;
+        font-weight: 400;
     }}
 
     QLabel#MutedText {{
-        color: {p.TEXT_SECONDARY};
+        color: {p.TEXT_MUTED};
         font-size: 12px;
+        font-weight: 400;
     }}
 
     QLabel#MetricValue {{
         color: {p.TEXT_PRIMARY};
         font-size: 20px;
-        font-weight: 700;
+        font-weight: 600;
     }}
 
-    /* ===== Status Badges ===== */
-    QLabel[badge="true"] {{
-        border-radius: 11px;
-        padding: 4px 10px;
-        font-size: 11px;
+    QLabel#ConfidenceBigValue {{
+        color: {p.BRASS};
+        font-size: 22px;
         font-weight: 600;
+    }}
+
+    QLabel#LogHeaderTitle {{
+        color: {p.TEXT_PRIMARY};
+        font-size: 12px;
+        font-weight: 600;
+    }}
+
+    QLabel#StepArrow {{
+        color: {p.TEXT_MUTED};
+        font-size: 12px;
+        font-weight: 400;
+        padding: 0px 2px;
+    }}
+
+    /* ===== Quiet Status Badges (No Decorative Dots or Glows) ===== */
+    QLabel[badge="true"] {{
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 11px;
+        font-weight: 500;
         border: 1px solid {p.BORDER};
-        background-color: {p.BG_HOVER};
+        background-color: {p.BG_INPUT};
         color: {p.TEXT_SECONDARY};
     }}
 
     QLabel[badge="true"][badgeVariant="accent"] {{
-        background-color: rgba(124, 92, 255, 0.16);
-        border: 1px solid rgba(124, 92, 255, 0.45);
-        color: #C4B5FD;
+        background-color: #261B17;
+        border: 1px solid #593225;
+        color: #E79B81;
+    }}
+
+    QLabel[badge="true"][badgeVariant="brass"] {{
+        background-color: #241F16;
+        border: 1px solid #5A4A2B;
+        color: {p.BRASS};
     }}
 
     QLabel[badge="true"][badgeVariant="success"] {{
-        background-color: rgba(16, 185, 129, 0.14);
-        border: 1px solid rgba(16, 185, 129, 0.45);
+        background-color: #16231B;
+        border: 1px solid #2E523B;
         color: {p.SUCCESS};
     }}
 
     QLabel[badge="true"][badgeVariant="warning"] {{
-        background-color: rgba(245, 158, 11, 0.14);
-        border: 1px solid rgba(245, 158, 11, 0.45);
-        color: {p.WARNING};
+        background-color: #241F16;
+        border: 1px solid #5A4A2B;
+        color: {p.BRASS};
     }}
 
     QLabel[badge="true"][badgeVariant="error"] {{
-        background-color: rgba(239, 68, 68, 0.14);
-        border: 1px solid rgba(239, 68, 68, 0.45);
+        background-color: #291817;
+        border: 1px solid #5F2D2A;
         color: {p.ERROR};
     }}
 
     QLabel[badge="true"][badgeVariant="neutral"] {{
-        background-color: {p.BG_HOVER};
+        background-color: {p.BG_INPUT};
         border: 1px solid {p.BORDER};
-        color: {p.TEXT_SECONDARY};
+        color: {p.TEXT_MUTED};
     }}
 
     QLabel[badge="true"][badgeVariant="crimson"] {{
-        background-color: rgba(155, 28, 49, 0.22);
-        border: 1px solid rgba(155, 28, 49, 0.65);
-        color: #FCA5A5;
+        background-color: #261B17;
+        border: 1px solid #5A4A2B;
+        color: {p.BRASS};
     }}
 
-    QLabel[pill="true"] {{
-        background-color: {p.BG_HOVER};
-        border: 1px solid {p.BORDER};
-        border-radius: 9px;
-        padding: 3px 9px;
-        font-size: 11px;
-        font-weight: 600;
-        color: {p.TEXT_PRIMARY};
-    }}
-
-    QLabel#ConfidenceBigValue {{
-        color: {p.TEXT_PRIMARY};
-        font-size: 26px;
-        font-weight: 700;
-    }}
-
-    /* ===== Buttons ===== */
-    QPushButton {{
-        background-color: {p.BG_HOVER};
-        color: {p.TEXT_PRIMARY};
-        border: 1px solid {p.BORDER};
-        border-radius: 8px;
-        padding: 7px 14px;
-        font-weight: 600;
-    }}
-
-    QPushButton:hover {{
-        background-color: #262B3D;
-        border-color: #323950;
-    }}
-
-    QPushButton:pressed {{
+    /* ===== Pipeline Stepper Pills (Muted Brass Active Highlight) ===== */
+    QPushButton#StepPill {{
         background-color: {p.BG_SURFACE};
+        border: 1px solid {p.BORDER};
+        border-radius: 6px;
+        padding: 4px 12px;
+        font-size: 12px;
+        font-weight: 500;
+        color: {p.TEXT_SECONDARY};
     }}
 
-    QPushButton:disabled {{
+    QPushButton#StepPill:hover {{
+        background-color: {p.BG_HOVER};
+        border-color: #3E3730;
+        color: {p.TEXT_PRIMARY};
+    }}
+
+    QPushButton#StepPill[stepState="active"] {{
+        background-color: #241F16;
+        border: 1px solid {p.BRASS};
+        color: {p.BRASS};
+        font-weight: 600;
+    }}
+
+    QPushButton#StepPill[stepState="completed"] {{
+        background-color: #16231B;
+        border: 1px solid #2E523B;
+        color: {p.SUCCESS};
+    }}
+
+    QPushButton#StepPill[stepState="pending"] {{
+        background-color: {p.BG_SURFACE};
+        border: 1px solid {p.BORDER};
         color: {p.TEXT_MUTED};
+    }}
+
+    /* ===== Scoped Viewport QPushButton Rules (ui/viewer_3d.py Controls) ===== */
+    QPushButton[preset="true"] {{
         background-color: {p.BG_INPUT};
-        border-color: {p.BORDER};
+        border: 1px solid {p.BORDER};
+        color: {p.TEXT_SECONDARY};
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-weight: 500;
     }}
 
-    QPushButton[variant="primary"] {{
-        background-color: {p.ACCENT};
+    QPushButton[preset="true"]:hover {{
+        background-color: {p.BG_HOVER};
+        color: {p.TEXT_PRIMARY};
+    }}
+
+    QPushButton[preset="true"][active="true"] {{
+        background-color: #261B17;
         border: 1px solid {p.ACCENT};
-        color: #FFFFFF;
-    }}
-
-    QPushButton[variant="primary"]:hover {{
-        background-color: {p.ACCENT_HOVER};
-        border-color: {p.ACCENT_HOVER};
-    }}
-
-    QPushButton[variant="primary"]:pressed {{
-        background-color: {p.ACCENT_PRESSED};
-        border-color: {p.ACCENT_PRESSED};
+        color: {p.TEXT_PRIMARY};
     }}
 
     QPushButton[variant="secondary"] {{
         background-color: {p.BG_SURFACE};
         border: 1px solid {p.BORDER};
         color: {p.TEXT_PRIMARY};
+        border-radius: 6px;
+        padding: 5px 12px;
+        font-size: 12px;
+        font-weight: 500;
     }}
 
     QPushButton[variant="secondary"]:hover {{
@@ -350,278 +357,15 @@ def get_stylesheet() -> str:
         background-color: transparent;
         border: 1px solid transparent;
         color: {p.TEXT_SECONDARY};
+        border-radius: 6px;
         padding: 5px 10px;
+        font-size: 12px;
+        font-weight: 500;
     }}
 
     QPushButton[variant="ghost"]:hover {{
         background-color: {p.BG_HOVER};
         color: {p.TEXT_PRIMARY};
-    }}
-
-    QPushButton[variant="danger"] {{
-        background-color: rgba(239, 68, 68, 0.16);
-        border: 1px solid rgba(239, 68, 68, 0.5);
-        color: {p.ERROR};
-    }}
-
-    QPushButton[variant="danger"]:hover {{
-        background-color: rgba(239, 68, 68, 0.25);
-        border-color: {p.ERROR};
-    }}
-
-    QPushButton[variant="crimson"] {{
-        background-color: {p.CRIMSON};
-        border: 1px solid rgba(212, 175, 55, 0.35);
-        color: #FFFFFF;
-    }}
-
-    QPushButton[variant="crimson"]:hover {{
-        background-color: {p.CRIMSON_HOVER};
-        border-color: {p.GOLD};
-    }}
-
-    QPushButton[variant="crimson"]:pressed {{
-        background-color: #7E1526;
-    }}
-
-    QPushButton[preset="true"] {{
-        background-color: {p.BG_INPUT};
-        border: 1px solid {p.BORDER};
-        color: {p.TEXT_SECONDARY};
-        border-radius: 6px;
-        padding: 4px 10px;
-        font-size: 11px;
-        font-weight: 600;
-    }}
-
-    QPushButton[preset="true"]:hover {{
-        background-color: {p.BG_HOVER};
-        color: {p.TEXT_PRIMARY};
-    }}
-
-    QPushButton[preset="true"][active="true"] {{
-        background-color: rgba(124, 92, 255, 0.20);
-        border: 1px solid {p.ACCENT};
-        color: #E0D7FF;
-    }}
-
-    /* ===== Inputs & Editors ===== */
-    QLineEdit,
-    QComboBox,
-    QSpinBox,
-    QDoubleSpinBox,
-    QPlainTextEdit,
-    QTextEdit {{
-        background-color: {p.BG_INPUT};
-        color: {p.TEXT_PRIMARY};
-        border: 1px solid {p.BORDER};
-        border-radius: 8px;
-        padding: 7px 10px;
-        selection-background-color: {p.ACCENT};
-        selection-color: #FFFFFF;
-    }}
-
-    QLineEdit:focus,
-    QComboBox:focus,
-    QSpinBox:focus,
-    QDoubleSpinBox:focus,
-    QPlainTextEdit:focus,
-    QTextEdit:focus {{
-        border: 1px solid {p.ACCENT};
-    }}
-
-    QComboBox::drop-down {{
-        border: none;
-        width: 24px;
-    }}
-
-    QComboBox QAbstractItemView {{
-        background-color: {p.BG_SURFACE};
-        color: {p.TEXT_PRIMARY};
-        border: 1px solid {p.BORDER};
-        selection-background-color: {p.ACCENT};
-    }}
-
-    /* ===== Progress Bars, Tables & Lists ===== */
-    QProgressBar {{
-        background-color: {p.BG_INPUT};
-        border: 1px solid {p.BORDER};
-        border-radius: 6px;
-        height: 10px;
-        text-align: center;
-        color: {p.TEXT_PRIMARY};
-        font-size: 10px;
-    }}
-
-    QProgressBar::chunk {{
-        background-color: {p.ACCENT};
-        border-radius: 5px;
-    }}
-
-    QProgressBar[danceBar="ahidous"]::chunk {{
-        background-color: {p.ACCENT};
-        border-radius: 5px;
-    }}
-
-    QProgressBar[danceBar="gnawa"]::chunk {{
-        background-color: {p.SUCCESS};
-        border-radius: 5px;
-    }}
-
-    QProgressBar[danceBar="reggada"]::chunk {{
-        background-color: {p.CRIMSON};
-        border-radius: 5px;
-    }}
-
-    /* ===== Pipeline Stepper & Studio Stage ===== */
-    QFrame#PipelineStepper {{
-        background-color: {p.BG_INPUT};
-        border-bottom: 1px solid {p.BORDER};
-    }}
-
-    QPushButton#StepPill {{
-        background-color: {p.BG_SURFACE};
-        border: 1px solid {p.BORDER};
-        border-radius: 14px;
-        padding: 4px 12px;
-        font-size: 12px;
-        font-weight: 600;
-        color: {p.TEXT_SECONDARY};
-    }}
-
-    QPushButton#StepPill:hover {{
-        border-color: #363D52;
-        color: {p.TEXT_PRIMARY};
-    }}
-
-    QPushButton#StepPill[stepState="active"] {{
-        background-color: rgba(124, 92, 255, 0.18);
-        border: 1px solid {p.ACCENT};
-        color: #E5DEFF;
-    }}
-
-    QPushButton#StepPill[stepState="completed"] {{
-        background-color: rgba(16, 185, 129, 0.14);
-        border: 1px solid rgba(16, 185, 129, 0.55);
-        color: {p.SUCCESS};
-    }}
-
-    QPushButton#StepPill[stepState="pending"] {{
-        background-color: {p.BG_SURFACE};
-        border: 1px solid {p.BORDER};
-        color: {p.TEXT_MUTED};
-    }}
-
-    QLabel#StepArrow {{
-        color: {p.TEXT_MUTED};
-        font-size: 12px;
-        font-weight: 700;
-        padding: 0px 2px;
-    }}
-
-    QFrame#StageSurface {{
-        background-color: {p.BG_STAGE};
-        border: 1px solid {p.BORDER};
-        border-radius: 10px;
-    }}
-
-    QSlider::groove:horizontal {{
-        background: {p.BG_INPUT};
-        border: 1px solid {p.BORDER};
-        height: 6px;
-        border-radius: 3px;
-    }}
-
-    QSlider::sub-page:horizontal {{
-        background: {p.ACCENT};
-        border-radius: 3px;
-    }}
-
-    QSlider::handle:horizontal {{
-        background: {p.TEXT_PRIMARY};
-        border: 2px solid {p.ACCENT};
-        width: 14px;
-        height: 14px;
-        margin: -5px 0;
-        border-radius: 8px;
-    }}
-
-    QSlider::handle:horizontal:hover {{
-        background: #FFFFFF;
-        border-color: {p.ACCENT_HOVER};
-    }}
-
-    QTableWidget,
-    QListWidget {{
-        background-color: {p.BG_INPUT};
-        border: 1px solid {p.BORDER};
-        border-radius: 8px;
-        gridline-color: {p.BORDER};
-        alternate-background-color: {p.BG_SURFACE};
-    }}
-
-    QHeaderView::section {{
-        background-color: {p.BG_SURFACE};
-        color: {p.TEXT_SECONDARY};
-        border: none;
-        border-bottom: 1px solid {p.BORDER};
-        border-right: 1px solid {p.BORDER};
-        padding: 6px 10px;
-        font-weight: 600;
-        font-size: 12px;
-    }}
-
-    QSplitter::handle {{
-        background-color: {p.BORDER};
-    }}
-
-    /* ===== Scrollbars ===== */
-    QScrollBar:vertical {{
-        background: transparent;
-        width: 8px;
-        margin: 2px 0px 2px 0px;
-    }}
-
-    QScrollBar::handle:vertical {{
-        background: {p.BORDER};
-        min-height: 28px;
-        border-radius: 4px;
-    }}
-
-    QScrollBar::handle:vertical:hover {{
-        background: #363D52;
-    }}
-
-    QScrollBar::add-line:vertical,
-    QScrollBar::sub-line:vertical,
-    QScrollBar::add-page:vertical,
-    QScrollBar::sub-page:vertical {{
-        background: none;
-        height: 0px;
-    }}
-
-    QScrollBar:horizontal {{
-        background: transparent;
-        height: 8px;
-        margin: 0px 2px 0px 2px;
-    }}
-
-    QScrollBar::handle:horizontal {{
-        background: {p.BORDER};
-        min-width: 28px;
-        border-radius: 4px;
-    }}
-
-    QScrollBar::handle:horizontal:hover {{
-        background: #363D52;
-    }}
-
-    QScrollBar::add-line:horizontal,
-    QScrollBar::sub-line:horizontal,
-    QScrollBar::add-page:horizontal,
-    QScrollBar::sub-page:horizontal {{
-        background: none;
-        width: 0px;
     }}
 
     /* ===== Collapsible Bottom Log Drawer ===== */
@@ -634,17 +378,11 @@ def get_stylesheet() -> str:
         background-color: {p.BG_SURFACE};
     }}
 
-    QLabel#LogHeaderTitle {{
-        color: {p.TEXT_PRIMARY};
-        font-size: 12px;
-        font-weight: 600;
-    }}
-
     QPlainTextEdit#LogConsole {{
         background-color: {p.BG_APP};
         color: {p.TEXT_SECONDARY};
         border: 1px solid {p.BORDER};
-        border-radius: 6px;
+        border-radius: 8px;
         padding: 8px 10px;
         font-family: "Cascadia Code", "Consolas", "Courier New", monospace;
         font-size: 12px;
@@ -662,8 +400,23 @@ def repolish(widget: QWidget) -> None:
 
 
 def apply_theme(app: QApplication) -> None:
-    """Apply Fusion style, base application font, and the dark studio QSS theme."""
-    app.setStyle("Fusion")
+    """Configure Fluent Dark Studio theme, Marrakech Terracotta accent, QPalette, and scoped QSS."""
+    setTheme(Theme.DARK, save=False)
+    setThemeColor(Palette.ACCENT, save=False)
+
+    qt_palette = app.palette()
+    qt_palette.setColor(QPalette.ColorRole.Window, QColor(Palette.BG_APP))
+    qt_palette.setColor(QPalette.ColorRole.Base, QColor(Palette.BG_SURFACE))
+    qt_palette.setColor(QPalette.ColorRole.AlternateBase, QColor(Palette.BG_INPUT))
+    qt_palette.setColor(QPalette.ColorRole.WindowText, QColor(Palette.TEXT_PRIMARY))
+    qt_palette.setColor(QPalette.ColorRole.Text, QColor(Palette.TEXT_PRIMARY))
+    qt_palette.setColor(QPalette.ColorRole.ButtonText, QColor(Palette.TEXT_PRIMARY))
+    qt_palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(Palette.TEXT_MUTED))
+    qt_palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor(Palette.TEXT_MUTED))
+    qt_palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(Palette.TEXT_MUTED))
+    qt_palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(Palette.TEXT_MUTED))
+    app.setPalette(qt_palette)
+
     base_font = QFont("Segoe UI", 10)
     base_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(base_font)
@@ -671,13 +424,13 @@ def apply_theme(app: QApplication) -> None:
 
 
 class StatusBadge(QLabel):
-    """Pill badge widget supporting semantic color variants."""
+    """Quiet semantic text badge supporting Moroccan Dark Studio status variants."""
 
     def __init__(
         self,
         text: str,
         variant: str = "neutral",
-        show_dot: bool = True,
+        show_dot: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -689,12 +442,12 @@ class StatusBadge(QLabel):
         self,
         text: str,
         variant: str = "neutral",
-        show_dot: bool = True,
+        show_dot: bool = False,
     ) -> None:
-        """Update badge text and semantic color variant."""
+        """Update badge text and semantic color variant without decorative status dots."""
+        _ = show_dot
         normalized_variant = variant if variant in VALID_BADGE_VARIANTS else "neutral"
-        display_text = f"● {text}" if show_dot else text
-        self.setText(display_text)
+        self.setText(text)
         self.setProperty("badgeVariant", normalized_variant)
         repolish(self)
 
@@ -703,14 +456,30 @@ def create_badge(
     text: str,
     variant: str = "neutral",
     parent: QWidget | None = None,
-    show_dot: bool = True,
+    show_dot: bool = False,
 ) -> StatusBadge:
-    """Factory helper for creating a styled StatusBadge."""
+    """Factory helper for creating a quiet StatusBadge."""
     return StatusBadge(text=text, variant=variant, show_dot=show_dot, parent=parent)
 
 
-class CardWidget(QFrame):
-    """Reusable styled surface card with optional title, subtitle, and badge."""
+class StudioSimpleCard(SimpleCardWidget):
+    """Warm obsidian SimpleCardWidget (#1D1A17 surface, 1px #2E2924 border, 12px radius)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setBorderRadius(12)
+
+    def paintEvent(self, e: object) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(QColor(Palette.BG_SURFACE))
+        painter.setPen(QPen(QColor(Palette.BORDER), 1.0))
+        r = float(self.borderRadius)
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), r, r)
+
+
+class CardWidget(StudioSimpleCard):
+    """Fluent Studio surface card with 20px padding, optional header, divider, and body layout."""
 
     def __init__(
         self,
@@ -721,30 +490,30 @@ class CardWidget(QFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setProperty("card", True)
 
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(18, 16, 18, 16)
+        root_layout.setContentsMargins(20, 16, 20, 16)
         root_layout.setSpacing(12)
 
         self.header_badge: StatusBadge | None = None
+        self.badge: StatusBadge | None = None
 
         if title or subtitle or badge_text:
             header_row = QHBoxLayout()
             header_row.setContentsMargins(0, 0, 0, 0)
-            header_row.setSpacing(10)
+            header_row.setSpacing(12)
 
             title_col = QVBoxLayout()
             title_col.setContentsMargins(0, 0, 0, 0)
-            title_col.setSpacing(2)
+            title_col.setSpacing(4)
 
             if title:
-                title_label = QLabel(title)
+                title_label = QLabel(title, self)
                 title_label.setObjectName("CardTitle")
                 title_col.addWidget(title_label)
 
             if subtitle:
-                subtitle_label = QLabel(subtitle)
+                subtitle_label = QLabel(subtitle, self)
                 subtitle_label.setObjectName("CardSubtitle")
                 subtitle_label.setWordWrap(True)
                 title_col.addWidget(subtitle_label)
@@ -757,6 +526,7 @@ class CardWidget(QFrame):
                     variant=badge_variant,
                     parent=self,
                 )
+                self.badge = self.header_badge
                 header_row.addWidget(
                     self.header_badge,
                     0,
@@ -765,13 +535,13 @@ class CardWidget(QFrame):
 
             root_layout.addLayout(header_row)
 
-            divider = QFrame()
+            divider = QFrame(self)
             divider.setObjectName("HorizontalDivider")
             root_layout.addWidget(divider)
 
         self.body_layout = QVBoxLayout()
         self.body_layout.setContentsMargins(0, 0, 0, 0)
-        self.body_layout.setSpacing(10)
+        self.body_layout.setSpacing(12)
         root_layout.addLayout(self.body_layout)
 
 
@@ -782,7 +552,7 @@ def create_card(
     badge_variant: str = "neutral",
     parent: QWidget | None = None,
 ) -> CardWidget:
-    """Factory helper for creating a styled CardWidget."""
+    """Factory helper for creating a styled Fluent CardWidget."""
     return CardWidget(
         title=title,
         subtitle=subtitle,
@@ -797,18 +567,18 @@ def create_section_header(
     subtitle: str = "",
     parent: QWidget | None = None,
 ) -> QWidget:
-    """Create a consistent section title + subtitle header block."""
+    """Create a calm section title + subtitle header block on a 4px spacing grid."""
     container = QWidget(parent)
     layout = QVBoxLayout(container)
     layout.setContentsMargins(0, 0, 0, 4)
     layout.setSpacing(4)
 
-    title_label = QLabel(title)
+    title_label = QLabel(title, container)
     title_label.setObjectName("SectionTitle")
     layout.addWidget(title_label)
 
     if subtitle:
-        subtitle_label = QLabel(subtitle)
+        subtitle_label = QLabel(subtitle, container)
         subtitle_label.setObjectName("SectionSubtitle")
         subtitle_label.setWordWrap(True)
         layout.addWidget(subtitle_label)
