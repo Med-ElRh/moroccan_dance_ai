@@ -1,0 +1,38 @@
+# Python & virtual environment
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Model weights & binaries
+models/*.task
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.weights
+*.task
+*.pt
+*.pth
+*.onnx
+*.weights
+
+# Datasets, videos & generated exports
+data/raw_videos/*
+!data/raw_videos/labels.json
+data/extracted_csv/
+data/processed_tensors/
+exports/
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.m4v
+
+# Environment, logs & OS files
+.env
+*.log
+.DS_Store
+Thumbs.db

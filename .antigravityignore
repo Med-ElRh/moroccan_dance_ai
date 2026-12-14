@@ -1,0 +1,44 @@
+# Python environments & caches
+.venv/
+venv/
+env/
+.conda/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Raw & processed datasets (prevents indexing videos, CSVs, and tensors)
+data/raw_videos/
+data/extracted_csv/
+data/processed_tensors/
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.csv
+*.npz
+*.npy
+
+# Binary model weights & pose assets
+models/*.task
+models/*.pt
+models/*.pth
+models/*.onnx
+
+# Generated 3D exports & scene files
+exports/bvh/
+*.bvh
+*.fbx
+*.blend
+*.blend1
+
+# IDE, OS & logs
+.git/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,23 @@
+# Moroccan Dance AI - Open-Source Python Dependencies (Python 3.11 / 3.12)
+
+# Desktop GUI
+PySide6>=6.6.0
+
+# Person Tracking & 3D Pose Extraction
+mediapipe>=0.10.14
+ultralytics>=8.3.0
+opencv-python>=4.9.0
+
+# Data Processing & Scientific Math
+numpy>=1.26.0
+pandas>=2.2.0
+scipy>=1.12.0
+
+# Dance Classification (LSTM)
+torch>=2.2.0
+
+# Visualization & Metrics
+matplotlib>=3.8.0
+
+# Optional Video Acquisition Utility
+yt-dlp>=2024.10.0
