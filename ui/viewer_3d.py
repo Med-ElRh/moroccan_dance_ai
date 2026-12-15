@@ -113,6 +113,8 @@ class CharacterViewer3D(QWidget):
         self.set_camera_preset("three_quarter")
 
     def _build_ui(self) -> None:
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(10)
@@ -131,39 +133,28 @@ class CharacterViewer3D(QWidget):
             self._preset_buttons[preset_key] = btn
 
         controls_row.addStretch(1)
-
-        self.mode_badge: StatusBadge = create_badge("Idle Stance", variant="accent", parent=self)
-        controls_row.addWidget(self.mode_badge)
-
-        self.play_btn = QPushButton("Play 3D", self)
-        self.play_btn.setProperty("variant", "secondary")
-        self.play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.play_btn.clicked.connect(self.toggle_playback)
-        controls_row.addWidget(self.play_btn)
-
-        self.reset_pose_btn = QPushButton("Reset Pose", self)
-        self.reset_pose_btn.setProperty("variant", "ghost")
-        self.reset_pose_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reset_pose_btn.clicked.connect(self.reset_pose)
-        controls_row.addWidget(self.reset_pose_btn)
-
         root_layout.addLayout(controls_row)
 
         # Viewport stage frame
         stage_frame = QFrame(self)
         stage_frame.setObjectName("StageSurface")
         stage_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        stage_frame.setMinimumHeight(320)
         stage_layout = QVBoxLayout(stage_frame)
         stage_layout.setContentsMargins(2, 2, 2, 2)
         stage_layout.setSpacing(0)
 
         self.viewport_stack = QStackedWidget(stage_frame)
         self.viewport_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.viewport_stack.setMinimumSize(300, 220)
 
         self.quick_widget: QQuickWidget | None = None
         try:
             self.quick_widget = QQuickWidget(self.viewport_stack)
+            self.quick_widget.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Expanding,
+            )
+            self.quick_widget.setMinimumSize(300, 220)
             self.quick_widget.setResizeMode(QQuickWidget.ResizeMode.SizeRootObjectToView)
             self.quick_widget.setClearColor(QColor(Palette.BG_APP))
             self.quick_widget.statusChanged.connect(self._on_quick_status_changed)
@@ -180,16 +171,37 @@ class CharacterViewer3D(QWidget):
         stage_layout.addWidget(self.viewport_stack)
         root_layout.addWidget(stage_frame, 1)
 
-        # Compact bottom hint line
+        # Compact bottom playback & status line
         hint_row = QHBoxLayout()
         hint_row.setContentsMargins(2, 0, 2, 0)
         hint_row.setSpacing(8)
+
+        self.play_btn = QPushButton("Play 3D", self)
+        self.play_btn.setProperty("variant", "secondary")
+        self.play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.play_btn.clicked.connect(self.toggle_playback)
+        hint_row.addWidget(self.play_btn)
+
+        self.reset_pose_btn = QPushButton("Reset Pose", self)
+        self.reset_pose_btn.setProperty("variant", "ghost")
+        self.reset_pose_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_pose_btn.clicked.connect(self.reset_pose)
+        hint_row.addWidget(self.reset_pose_btn)
+
         self.hint_label = QLabel(
             "Drag to orbit • Scroll to zoom • Double-click viewport to reset camera",
             self,
         )
         self.hint_label.setObjectName("MutedText")
+        self.hint_label.setMinimumWidth(0)
+        self.hint_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
         hint_row.addWidget(self.hint_label, 1)
+
+        self.mode_badge: StatusBadge = create_badge("Idle Stance", variant="accent", parent=self)
+        hint_row.addWidget(self.mode_badge)
 
         self.frame_badge = create_badge("Idle Loop", variant="neutral", parent=self, show_dot=False)
         hint_row.addWidget(self.frame_badge)

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QTableWidget,
@@ -394,7 +395,7 @@ class VideoPoseCanvas(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("StageSurface")
-        self.setMinimumHeight(320)
+        self.setMinimumSize(180, 72)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._live_pixmap: QPixmap | None = None
@@ -516,6 +517,8 @@ class VideoPoseCanvas(QFrame):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         inner = self.rect().adjusted(4, 4, -4, -4)
+        if inner.width() <= 0 or inner.height() <= 0:
+            return
         painter.fillRect(inner, QColor(Palette.BG_STAGE))
 
         pixmap = self._live_pixmap if self._live_pixmap is not None else self._cached_video_pixmap
@@ -553,7 +556,10 @@ class VideoPoseCanvas(QFrame):
         center_y = inner.center().y() - 28
         paint_khatam_star(painter, center_x, center_y, 28.0, color=Palette.BORDER, stroke_width=1.5)
         painter.setPen(QColor(Palette.TEXT_MUTED))
-        text_rect = QRect(inner.x() + 24, int(center_y + 38), max(120, inner.width() - 48), 52)
+        pad_x = min(24, max(8, inner.width() // 10))
+        text_w = max(40, inner.width() - 2 * pad_x)
+        text_h = max(48, inner.bottom() - int(center_y + 38) - 8)
+        text_rect = QRect(inner.x() + pad_x, int(center_y + 38), text_w, text_h)
         painter.drawText(
             text_rect,
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
@@ -653,21 +659,20 @@ class StudioView(QWidget):
         self._class_name_labels: dict[str, QLabel] = {}
         self._bars_widget: QWidget | None = None
         self._bars_layout: QGridLayout | None = None
+        self._3d_expanded: bool = False
+        self._pre_expand_left_visible: bool = True
+        self._pre_expand_main_sizes: list[int] | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 16, 24, 16)
-        root.setSpacing(16)
+        root.setContentsMargins(20, 12, 20, 12)
+        root.setSpacing(12)
 
-        # Top Studio Action Bar (2 compact aligned rows)
+        # Single Slim Top Studio Action Bar
         toolbar_card = StudioSimpleCard(self)
-        tb_root = QVBoxLayout(toolbar_card)
-        tb_root.setContentsMargins(16, 12, 16, 12)
-        tb_root.setSpacing(8)
-
-        source_row = QHBoxLayout()
-        source_row.setContentsMargins(0, 0, 0, 0)
+        source_row = QHBoxLayout(toolbar_card)
+        source_row.setContentsMargins(16, 10, 16, 10)
         source_row.setSpacing(8)
 
         self.import_btn = PushButton(FluentIcon.VIDEO, "Import Video", toolbar_card)
@@ -680,12 +685,13 @@ class StudioView(QWidget):
         source_row.addWidget(self.load_csv_btn)
 
         self.video_badge = create_badge("No Video Loaded", variant="neutral", parent=toolbar_card)
+        self.video_badge.setMaximumWidth(240)
         source_row.addWidget(self.video_badge)
 
         source_row.addStretch(1)
 
         self.demo_combo = ComboBox(toolbar_card)
-        self.demo_combo.setMinimumWidth(160)
+        self.demo_combo.setMinimumWidth(145)
         for cls_name in PROCEDURAL_DEMO_CLASSES:
             display = get_display_label(cls_name, self._label_names)
             self.demo_combo.addItem(f"{display} Demo", userData=cls_name)
@@ -696,197 +702,357 @@ class StudioView(QWidget):
             lambda: self.load_demo_clicked.emit(str(self.demo_combo.currentData()))
         )
         source_row.addWidget(self.load_demo_btn)
-        tb_root.addLayout(source_row)
-
-        track_row = QHBoxLayout()
-        track_row.setContentsMargins(0, 0, 0, 0)
-        track_row.setSpacing(8)
-
-        track_row.addWidget(_body_label("Tracking", toolbar_card))
-        self.tracking_mode_combo = ComboBox(toolbar_card)
-        self.tracking_mode_combo.setMinimumWidth(180)
-        self.tracking_mode_combo.addItem("Single Dancer", userData=TrackingMode.SINGLE_DANCER.value)
-        self.tracking_mode_combo.addItem("Multi-Dancer Tracking", userData=TrackingMode.MULTI_DANCER.value)
-        self.tracking_mode_combo.currentIndexChanged.connect(self._on_tracking_mode_changed)
-        track_row.addWidget(self.tracking_mode_combo)
-
-        self.detect_dancers_btn = PushButton(FluentIcon.PEOPLE, "Detect Dancers", toolbar_card)
-        self.detect_dancers_btn.setEnabled(False)
-        self.detect_dancers_btn.setToolTip("Detect people in the loaded video and populate ByteTrack IDs")
-        self.detect_dancers_btn.clicked.connect(self.detect_dancers_clicked.emit)
-        track_row.addWidget(self.detect_dancers_btn)
-
-        self.detected_dancers_combo = ComboBox(toolbar_card)
-        self.detected_dancers_combo.addItem("Auto (Highest Conf)", userData=None)
-        self.detected_dancers_combo.setMinimumWidth(168)
-        self.detected_dancers_combo.currentIndexChanged.connect(self._on_detected_dancer_selected)
-        track_row.addWidget(self.detected_dancers_combo)
-
-        track_row.addWidget(_body_label("Track ID", toolbar_card))
-        self.track_id_spin = SpinBox(toolbar_card)
-        self.track_id_spin.setRange(0, 999)
-        self.track_id_spin.setSpecialValueText("Auto")
-        self.track_id_spin.setToolTip("0 = Auto-select highest confidence person; >0 = specific ByteTrack ID")
-        self.track_id_spin.setEnabled(False)
-        track_row.addWidget(self.track_id_spin)
-
-        track_row.addStretch(1)
 
         self.run_analysis_btn = PrimaryPushButton(FluentIcon.PLAY, "Run Analysis", toolbar_card)
         self.run_analysis_btn.setEnabled(False)
         self.run_analysis_btn.clicked.connect(self.run_analysis_clicked.emit)
-        track_row.addWidget(self.run_analysis_btn)
+        source_row.addWidget(self.run_analysis_btn)
 
         self.cancel_btn = TransparentPushButton(FluentIcon.CANCEL, "Cancel", toolbar_card)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_analysis_clicked.emit)
-        track_row.addWidget(self.cancel_btn)
+        source_row.addWidget(self.cancel_btn)
 
-        tb_root.addLayout(track_row)
         root.addWidget(toolbar_card)
 
-        # Dual Studio Stage: Left (2D Video + Pose Overlay) & Right (Live 3D Character)
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        splitter.setHandleWidth(4)
-        splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        # Asymmetric 2-Column Main Horizontal Splitter: Left Column (2D + Telemetry) <-> Right 3D Hero
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setHandleWidth(6)
+        self.main_splitter.setOpaqueResize(True)
+        self.main_splitter.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
 
-        left_card = create_card(
+        self.left_splitter = QSplitter(Qt.Orientation.Vertical, self.main_splitter)
+        self.left_splitter.setChildrenCollapsible(False)
+        self.left_splitter.setHandleWidth(6)
+        self.left_splitter.setOpaqueResize(True)
+        self.left_splitter.setMinimumWidth(280)
+        self.left_splitter.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        # Top-Left: Video & 2D Pose Card
+        self.left_card = create_card(
             title="Video & 2D Pose",
-            subtitle="Aspect-preserved frame with synchronized 33-landmark overlay",
             badge_text="2D Stage",
             badge_variant="neutral",
-            parent=splitter,
+            parent=self.left_splitter,
         )
-        self.video_canvas = VideoPoseCanvas(left_card)
-        left_card.body_layout.addWidget(self.video_canvas, 1)
+        self.left_card.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+        self.left_card.setMinimumHeight(180)
+        self.video_canvas = VideoPoseCanvas(self.left_card)
+        self.left_card.body_layout.addWidget(self.video_canvas, 1)
 
         playback_row = QHBoxLayout()
-        playback_row.setContentsMargins(0, 4, 0, 0)
+        playback_row.setContentsMargins(0, 2, 0, 0)
         playback_row.setSpacing(8)
 
-        self.play_btn = PushButton(FluentIcon.PLAY, "Play", left_card)
-        self.play_btn.setFixedWidth(92)
+        self.play_btn = PushButton(FluentIcon.PLAY, "Play", self.left_card)
+        self.play_btn.setFixedWidth(78)
         self.play_btn.setEnabled(False)
         playback_row.addWidget(self.play_btn)
 
-        self.timeline_slider = Slider(Qt.Orientation.Horizontal, left_card)
+        self.timeline_slider = Slider(Qt.Orientation.Horizontal, self.left_card)
         self.timeline_slider.setRange(0, 0)
+        self.timeline_slider.setMinimumWidth(48)
+        self.timeline_slider.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
         self.timeline_slider.setEnabled(False)
         playback_row.addWidget(self.timeline_slider, 1)
 
-        self.time_readout = _muted_label("00:00.0 / 00:00.0 | Frame 0/0", left_card)
-        playback_row.addWidget(self.time_readout)
+        self.left_card.body_layout.addLayout(playback_row)
 
-        left_card.body_layout.addLayout(playback_row)
-
-        right_card = create_card(
-            title="3D Character Viewport",
-            subtitle="13-joint articulated rig — orbit, zoom, and camera presets",
-            badge_text="3D Stage",
-            badge_variant="neutral",
-            parent=splitter,
-        )
-        self.viewer_3d = CharacterViewer3D(parent=right_card)
-        right_card.body_layout.addWidget(self.viewer_3d, 1)
-
-        smoothing_row = QHBoxLayout()
-        smoothing_row.setContentsMargins(0, 4, 0, 0)
-        smoothing_row.setSpacing(8)
-        smoothing_row.addWidget(_body_label("Smoothing", right_card))
-        self.smoothing_slider = Slider(Qt.Orientation.Horizontal, right_card)
-        self.smoothing_slider.setRange(0, 100)
-        self.smoothing_slider.setValue(DEFAULT_SMOOTHING_PERCENT)
-        self.smoothing_slider.setToolTip("0% = Unsmoothed raw per-frame motion; 100% = Full temporal smoothing")
-        self.smoothing_value_label = _muted_label(f"{DEFAULT_SMOOTHING_PERCENT}%", right_card)
-        self.smoothing_value_label.setFixedWidth(40)
-        self.smoothing_value_label.setAlignment(
+        self.time_readout = _muted_label("00:00.0 / 00:00.0 | Frame 0/0", self.left_card)
+        self.time_readout.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        smoothing_row.addWidget(self.smoothing_slider, 1)
-        smoothing_row.addWidget(self.smoothing_value_label)
-        right_card.body_layout.addLayout(smoothing_row)
+        self.time_readout.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.time_readout.setMinimumWidth(0)
+        self.left_card.body_layout.addWidget(self.time_readout)
 
-        splitter.addWidget(left_card)
-        splitter.addWidget(right_card)
-        splitter.setSizes([640, 680])
-        root.addWidget(splitter, 1)
+        # Bottom-Left: Scrollable Tracking, Detected Dance & Export Controls
+        self.summary_card = StudioSimpleCard(self.left_splitter)
+        self.summary_card.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+        self.summary_card.setMinimumHeight(110)
+        card_outer = QVBoxLayout(self.summary_card)
+        card_outer.setContentsMargins(14, 12, 14, 12)
+        card_outer.setSpacing(0)
 
-        # Bottom Strip: Prediction summary, class probabilities, movement tags, & export actions
-        summary_card = StudioSimpleCard(self)
-        sum_layout = QVBoxLayout(summary_card)
-        sum_layout.setContentsMargins(20, 14, 20, 14)
+        self.telemetry_scroll = QScrollArea(self.summary_card)
+        self.telemetry_scroll.setObjectName("TelemetryScroll")
+        self.telemetry_scroll.setWidgetResizable(True)
+        self.telemetry_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.telemetry_scroll.setMinimumHeight(80)
+        self.telemetry_scroll.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+        if self.telemetry_scroll.viewport() is not None:
+            self.telemetry_scroll.viewport().setObjectName("TelemetryViewport")
+            self.telemetry_scroll.viewport().setAutoFillBackground(False)
+
+        scroll_content = QWidget(self.telemetry_scroll)
+        scroll_content.setObjectName("TelemetryContent")
+        scroll_content.setAutoFillBackground(False)
+        sum_layout = QVBoxLayout(scroll_content)
+        sum_layout.setContentsMargins(2, 2, 6, 2)
         sum_layout.setSpacing(10)
 
-        top_sum = QHBoxLayout()
-        top_sum.setSpacing(16)
+        # (a) Tracking & Track ID controls
+        sum_layout.addWidget(_muted_label("Tracking & Dancer Isolation", scroll_content))
+        track_grid = QGridLayout()
+        track_grid.setContentsMargins(0, 0, 0, 0)
+        track_grid.setHorizontalSpacing(8)
+        track_grid.setVerticalSpacing(6)
 
-        pred_col = QVBoxLayout()
-        pred_col.setSpacing(4)
-        pred_header = _muted_label("Detected dance", summary_card)
-        pred_col.addWidget(pred_header)
+        self.tracking_mode_combo = ComboBox(scroll_content)
+        self.tracking_mode_combo.setMinimumWidth(110)
+        self.tracking_mode_combo.addItem("Single Dancer", userData=TrackingMode.SINGLE_DANCER.value)
+        self.tracking_mode_combo.addItem("Multi-Dancer Tracking", userData=TrackingMode.MULTI_DANCER.value)
+        self.tracking_mode_combo.currentIndexChanged.connect(self._on_tracking_mode_changed)
+        track_grid.addWidget(self.tracking_mode_combo, 0, 0)
+
+        self.detect_dancers_btn = PushButton(FluentIcon.PEOPLE, "Detect Dancers", scroll_content)
+        self.detect_dancers_btn.setEnabled(False)
+        self.detect_dancers_btn.setToolTip("Detect people in the loaded video and populate ByteTrack IDs")
+        self.detect_dancers_btn.clicked.connect(self.detect_dancers_clicked.emit)
+        track_grid.addWidget(self.detect_dancers_btn, 0, 1)
+
+        self.detected_dancers_combo = ComboBox(scroll_content)
+        self.detected_dancers_combo.addItem("Auto (Highest Conf)", userData=None)
+        self.detected_dancers_combo.setMinimumWidth(110)
+        self.detected_dancers_combo.currentIndexChanged.connect(self._on_detected_dancer_selected)
+        track_grid.addWidget(self.detected_dancers_combo, 1, 0)
+
+        track_id_row = QHBoxLayout()
+        track_id_row.setContentsMargins(0, 0, 0, 0)
+        track_id_row.setSpacing(6)
+        track_id_row.addWidget(_muted_label("Track ID", scroll_content))
+        self.track_id_spin = SpinBox(scroll_content)
+        self.track_id_spin.setRange(0, 999)
+        self.track_id_spin.setSpecialValueText("Auto")
+        self.track_id_spin.setToolTip("0 = Auto-select highest confidence person; >0 = specific ByteTrack ID")
+        self.track_id_spin.setEnabled(False)
+        track_id_row.addWidget(self.track_id_spin, 1)
+        track_grid.addLayout(track_id_row, 1, 1)
+        track_grid.setColumnStretch(0, 1)
+        sum_layout.addLayout(track_grid)
+
+        div_track = QFrame(scroll_content)
+        div_track.setObjectName("HorizontalDivider")
+        sum_layout.addWidget(div_track)
+
+        # (b) Detected dance badge, movement tags, & dynamic class probability bars
+        pred_header_row = QHBoxLayout()
+        pred_header_row.setContentsMargins(0, 0, 0, 0)
+        pred_header_row.setSpacing(8)
+        pred_header_row.addWidget(_muted_label("Detected Dance", scroll_content))
+        pred_header_row.addStretch(1)
+
+        self.pills_row = QHBoxLayout()
+        self.pills_row.setContentsMargins(0, 0, 0, 0)
+        self.pills_row.setSpacing(6)
+        self._movement_container = QWidget(scroll_content)
+        self._movement_container.setLayout(self.pills_row)
+        pred_header_row.addWidget(self._movement_container)
+        sum_layout.addLayout(pred_header_row)
 
         pred_row = QHBoxLayout()
+        pred_row.setContentsMargins(0, 0, 0, 0)
         pred_row.setSpacing(8)
-        self.detected_dance_badge = create_badge("Idle / Ready", variant="neutral", parent=summary_card)
-        self.confidence_label = QLabel("—", summary_card)
+        self.detected_dance_badge = create_badge("Idle / Ready", variant="neutral", parent=scroll_content)
+        self.confidence_label = QLabel("—", scroll_content)
         self.confidence_label.setObjectName("ConfidenceBigValue")
         pred_row.addWidget(self.detected_dance_badge)
         pred_row.addWidget(self.confidence_label)
-        pred_col.addLayout(pred_row)
-        top_sum.addLayout(pred_col)
+        pred_row.addStretch(1)
+        sum_layout.addLayout(pred_row)
 
-        self._bars_widget = QWidget(summary_card)
+        self._bars_widget = QWidget(scroll_content)
         self._bars_layout = QGridLayout(self._bars_widget)
-        self._bars_layout.setContentsMargins(12, 0, 12, 0)
-        self._bars_layout.setHorizontalSpacing(12)
+        self._bars_layout.setContentsMargins(0, 2, 0, 2)
+        self._bars_layout.setHorizontalSpacing(10)
         self._bars_layout.setVerticalSpacing(4)
         self._rebuild_probability_bars(self._classes, self._label_names)
-        top_sum.addWidget(self._bars_widget, 1)
+        sum_layout.addWidget(self._bars_widget)
 
-        right_actions = QVBoxLayout()
-        right_actions.setSpacing(8)
+        div_export = QFrame(scroll_content)
+        div_export.setObjectName("HorizontalDivider")
+        sum_layout.addWidget(div_export)
 
-        self.pills_row = QHBoxLayout()
-        self.pills_row.setSpacing(6)
-        self._movement_container = QWidget(summary_card)
-        self._movement_container.setLayout(self.pills_row)
-        right_actions.addWidget(self._movement_container, 0, Qt.AlignmentFlag.AlignRight)
-
+        # (c) Reset, Export .BVH, Open in Blender & status progress line
         btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(8)
-        self.reset_btn = TransparentPushButton("Reset", summary_card)
+        self.reset_btn = TransparentPushButton("Reset", scroll_content)
         self.reset_btn.clicked.connect(self.reset_studio_clicked.emit)
 
-        self.export_bvh_btn = PushButton(FluentIcon.SAVE, "Export .BVH", summary_card)
+        self.export_bvh_btn = PushButton(FluentIcon.SAVE, "Export .BVH", scroll_content)
         self.export_bvh_btn.setEnabled(False)
         self.export_bvh_btn.clicked.connect(self.export_bvh_clicked.emit)
 
-        self.open_blender_btn = PrimaryPushButton(FluentIcon.SHARE, "Open in Blender 5.3.0", summary_card)
+        self.open_blender_btn = PrimaryPushButton(FluentIcon.SHARE, "Open in Blender", scroll_content)
+        self.open_blender_btn.setToolTip("Open exported BVH in Blender 5.3.0")
         self.open_blender_btn.setEnabled(False)
         self.open_blender_btn.clicked.connect(self.open_blender_clicked.emit)
 
         btn_row.addWidget(self.reset_btn)
-        btn_row.addWidget(self.export_bvh_btn)
-        btn_row.addWidget(self.open_blender_btn)
-        right_actions.addLayout(btn_row)
+        btn_row.addWidget(self.export_bvh_btn, 1)
+        btn_row.addWidget(self.open_blender_btn, 1)
+        sum_layout.addLayout(btn_row)
 
-        top_sum.addLayout(right_actions)
-        sum_layout.addLayout(top_sum)
-
-        prog_row = QHBoxLayout()
-        prog_row.setSpacing(12)
-        self.progress_bar = ProgressBar(summary_card)
+        prog_col = QVBoxLayout()
+        prog_col.setContentsMargins(0, 2, 0, 0)
+        prog_col.setSpacing(4)
+        self.progress_bar = ProgressBar(scroll_content)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_label = _muted_label(
             "Ready — Import a video, load an extracted CSV, or preview a demo dance",
-            summary_card,
+            scroll_content,
         )
-        prog_row.addWidget(self.progress_bar, 1)
-        prog_row.addWidget(self.progress_label)
-        sum_layout.addLayout(prog_row)
+        self.progress_label.setWordWrap(True)
+        prog_col.addWidget(self.progress_bar)
+        prog_col.addWidget(self.progress_label)
+        sum_layout.addLayout(prog_col)
+        sum_layout.addStretch(1)
 
-        root.addWidget(summary_card)
+        self.telemetry_scroll.setWidget(scroll_content)
+        card_outer.addWidget(self.telemetry_scroll, 1)
+
+        self.left_splitter.addWidget(self.left_card)
+        self.left_splitter.addWidget(self.summary_card)
+        self.left_splitter.setStretchFactor(0, 3)
+        self.left_splitter.setStretchFactor(1, 2)
+        self.left_splitter.setSizes([406, 294])
+
+        # Right Pane: Full-Height 3D Character Viewport Card
+        self.right_card = create_card(
+            title="3D Character Viewport",
+            parent=self.main_splitter,
+        )
+        self.right_card.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        self.viewer_3d = CharacterViewer3D(parent=self.right_card)
+        self.viewer_3d.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+        self.viewer_3d.viewport_stack.setMinimumSize(320, 260)
+        if self.viewer_3d.quick_widget is not None:
+            self.viewer_3d.quick_widget.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Expanding,
+            )
+            self.viewer_3d.quick_widget.setMinimumSize(320, 260)
+
+        # Keep internal badges alive for CharacterViewer3D status updates, and strip extra bars
+        self.viewer_3d.hint_label.hide()
+        self.viewer_3d.mode_badge.hide()
+        self.viewer_3d.frame_badge.hide()
+        viewer_layout = self.viewer_3d.layout()
+        if viewer_layout is not None:
+            if viewer_layout.count() >= 3:
+                top_item = viewer_layout.takeAt(0)
+                if top_item is not None and top_item.layout() is not None:
+                    while top_item.layout().count():
+                        top_item.layout().takeAt(0)
+                bottom_item = viewer_layout.takeAt(viewer_layout.count() - 1)
+                if bottom_item is not None and bottom_item.layout() is not None:
+                    while bottom_item.layout().count():
+                        bottom_item.layout().takeAt(0)
+            viewer_layout.setSpacing(0)
+
+        # Card Header: compact camera presets (Front, Side, 3/4, Reset) + Expand toggle
+        self._icon_expand_3d = FluentIcon.FULL_SCREEN.colored(
+            QColor(Palette.TEXT_PRIMARY),
+            QColor(Palette.TEXT_PRIMARY),
+        )
+        self._icon_restore_3d = FluentIcon.BACK_TO_WINDOW.colored(
+            QColor(Palette.TEXT_PRIMARY),
+            QColor(Palette.TEXT_PRIMARY),
+        )
+        self.expand_3d_btn = TransparentToolButton(self._icon_expand_3d, self.right_card)
+        self.expand_3d_btn.setFixedSize(28, 28)
+        self.expand_3d_btn.setIconSize(QSize(14, 14))
+        self.expand_3d_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.expand_3d_btn.setToolTip("Expand 3D viewport to fill Studio canvas")
+        self.expand_3d_btn.clicked.connect(self.toggle_expand_3d_viewport)
+
+        compact_preset_labels = {
+            "front": "Front",
+            "side": "Side",
+            "three_quarter": "3/4",
+            "reset": "Reset",
+        }
+        if self.right_card.header_layout is not None:
+            preset_row = QHBoxLayout()
+            preset_row.setContentsMargins(0, 0, 0, 0)
+            preset_row.setSpacing(6)
+            for key, compact_label in compact_preset_labels.items():
+                btn = self.viewer_3d._preset_buttons.get(key)
+                if btn is not None:
+                    btn.setParent(self.right_card)
+                    btn.setText(compact_label)
+                    preset_row.addWidget(btn)
+            self.right_card.header_layout.addLayout(preset_row)
+            self.right_card.header_layout.addWidget(
+                self.expand_3d_btn,
+                0,
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+            )
+
+        self.right_card.body_layout.addWidget(self.viewer_3d, 1)
+
+        # Card Footer: Play 3D, Reset Pose, and Smoothing slider + percentage
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(0, 2, 0, 0)
+        footer_row.setSpacing(8)
+
+        self.viewer_3d.play_btn.setParent(self.right_card)
+        self.viewer_3d.reset_pose_btn.setParent(self.right_card)
+        footer_row.addWidget(self.viewer_3d.play_btn)
+        footer_row.addWidget(self.viewer_3d.reset_pose_btn)
+
+        footer_row.addWidget(_body_label("Smoothing", self.right_card))
+        self.smoothing_slider = Slider(Qt.Orientation.Horizontal, self.right_card)
+        self.smoothing_slider.setRange(0, 100)
+        self.smoothing_slider.setMinimumWidth(60)
+        self.smoothing_slider.setValue(DEFAULT_SMOOTHING_PERCENT)
+        self.smoothing_slider.setToolTip("0% = Unsmoothed raw per-frame motion; 100% = Full temporal smoothing")
+        self.smoothing_value_label = _muted_label(f"{DEFAULT_SMOOTHING_PERCENT}%", self.right_card)
+        self.smoothing_value_label.setFixedWidth(36)
+        self.smoothing_value_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        footer_row.addWidget(self.smoothing_slider, 1)
+        footer_row.addWidget(self.smoothing_value_label)
+        self.right_card.body_layout.addLayout(footer_row)
+
+        self.main_splitter.addWidget(self.left_splitter)
+        self.main_splitter.addWidget(self.right_card)
+        self.main_splitter.setStretchFactor(0, 2)
+        self.main_splitter.setStretchFactor(1, 3)
+        self.main_splitter.setSizes([540, 745])
+        root.addWidget(self.main_splitter, 1)
 
         # Wire synchronized 2D <-> 3D playback & live smoothing controls
         self.play_btn.clicked.connect(self.viewer_3d.toggle_playback)
@@ -897,6 +1063,38 @@ class StudioView(QWidget):
         self.viewer_3d.playback_state_changed.connect(self._on_viewer_playback_changed)
         self.viewer_3d.status_message.connect(self.log_message.emit)
         self.set_movement_tags(("Awaiting Input", "Idle Stance"))
+
+    def is_3d_expanded(self) -> bool:
+        """Return whether the 3D viewport is expanded to fill the Studio canvas."""
+        return self._3d_expanded
+
+    def set_3d_expanded(self, expanded: bool) -> None:
+        """Toggle expanded 3D viewport mode while preserving prior visibility and splitter sizes."""
+        target = bool(expanded)
+        if target == self._3d_expanded:
+            return
+
+        if target:
+            self._pre_expand_left_visible = not self.left_splitter.isHidden()
+            sizes = self.main_splitter.sizes()
+            if sum(sizes) > 0:
+                self._pre_expand_main_sizes = sizes
+
+            self.left_splitter.setVisible(False)
+            self._3d_expanded = True
+            self.expand_3d_btn.setIcon(self._icon_restore_3d)
+            self.expand_3d_btn.setToolTip("Restore Studio layout")
+        else:
+            self.left_splitter.setVisible(self._pre_expand_left_visible)
+            if self._pre_expand_main_sizes and self._pre_expand_left_visible:
+                self.main_splitter.setSizes(self._pre_expand_main_sizes)
+            self._3d_expanded = False
+            self.expand_3d_btn.setIcon(self._icon_expand_3d)
+            self.expand_3d_btn.setToolTip("Expand 3D viewport to fill Studio canvas")
+
+    def toggle_expand_3d_viewport(self) -> None:
+        """Expand or restore the 3D Character Viewport inside the Studio canvas."""
+        self.set_3d_expanded(not self._3d_expanded)
 
     def _on_tracking_mode_changed(self) -> None:
         is_multi = str(self.tracking_mode_combo.currentData()) == TrackingMode.MULTI_DANCER.value
@@ -986,7 +1184,7 @@ class StudioView(QWidget):
         for idx, cls_name in enumerate(classes):
             display = get_display_label(cls_name, effective_labels)
             lbl = _body_label(display, self._bars_widget)
-            lbl.setMinimumWidth(96)
+            lbl.setMinimumWidth(76)
             bar = ProgressBar(self._bars_widget)
             bar.setRange(0, 100)
             bar.setValue(0)

@@ -167,8 +167,68 @@ def get_stylesheet() -> str:
         border-bottom: 1px solid {p.BORDER};
     }}
 
+    QSplitter {{
+        background: transparent;
+        border: none;
+    }}
+
     QSplitter::handle {{
+        background-color: transparent;
+        border-radius: 1px;
+    }}
+
+    QSplitter::handle:horizontal {{
+        margin: 12px 2px;
         background-color: {p.BORDER};
+    }}
+
+    QSplitter::handle:vertical {{
+        margin: 2px 12px;
+        background-color: {p.BORDER};
+    }}
+
+    QSplitter::handle:hover,
+    QSplitter::handle:pressed {{
+        background-color: {p.ACCENT};
+    }}
+
+    QScrollArea {{
+        background: transparent;
+        border: none;
+    }}
+
+    QScrollArea > QWidget > QWidget {{
+        background: transparent;
+    }}
+
+    QWidget#TelemetryViewport,
+    QWidget#TelemetryContent {{
+        background: transparent;
+        border: none;
+    }}
+
+    QScrollArea#TelemetryScroll QScrollBar:vertical {{
+        background: transparent;
+        width: 6px;
+        margin: 2px 0px;
+    }}
+
+    QScrollArea#TelemetryScroll QScrollBar::handle:vertical {{
+        background: {p.BORDER};
+        border-radius: 3px;
+        min-height: 24px;
+    }}
+
+    QScrollArea#TelemetryScroll QScrollBar::handle:vertical:hover {{
+        background: {p.ACCENT};
+    }}
+
+    QScrollArea#TelemetryScroll QScrollBar::add-line:vertical,
+    QScrollArea#TelemetryScroll QScrollBar::sub-line:vertical,
+    QScrollArea#TelemetryScroll QScrollBar::add-page:vertical,
+    QScrollArea#TelemetryScroll QScrollBar::sub-page:vertical {{
+        background: transparent;
+        height: 0px;
     }}
 
     /* ===== Typography Hierarchy (Weights 400-600 Only) ===== */
@@ -495,11 +555,13 @@ class CardWidget(StudioSimpleCard):
         root_layout.setContentsMargins(20, 16, 20, 16)
         root_layout.setSpacing(12)
 
+        self.header_layout: QHBoxLayout | None = None
         self.header_badge: StatusBadge | None = None
         self.badge: StatusBadge | None = None
 
         if title or subtitle or badge_text:
             header_row = QHBoxLayout()
+            self.header_layout = header_row
             header_row.setContentsMargins(0, 0, 0, 0)
             header_row.setSpacing(12)
 
@@ -542,7 +604,7 @@ class CardWidget(StudioSimpleCard):
         self.body_layout = QVBoxLayout()
         self.body_layout.setContentsMargins(0, 0, 0, 0)
         self.body_layout.setSpacing(12)
-        root_layout.addLayout(self.body_layout)
+        root_layout.addLayout(self.body_layout, 1)
 
 
 def create_card(
