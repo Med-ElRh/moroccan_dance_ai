@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
+import json
 import math
 from pathlib import Path
 import statistics
@@ -341,10 +342,75 @@ def _quat_slerp_shortest(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray
 
 def quat_slerp_shortest_tuple(q0: Sequence[float], q1: Sequence[float], t: float) -> QuatTuple:
     """Shortest-path quaternion SLERP accepting and returning `(w, x, y, z)` 4-tuples."""
-    a = np.array([float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3])], dtype=np.float64)
-    b = np.array([float(q1[0]), float(q1[1]), float(q1[2]), float(q1[3])], dtype=np.float64)
-    out = _quat_slerp_shortest(a, b, t)
-    return (float(out[0]), float(out[1]), float(out[2]), float(out[3]))
+    clamped_t = max(0.0, min(1.0, float(t)))
+    aw, ax, ay, az = float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3])
+    an = math.sqrt(aw * aw + ax * ax + ay * ay + az * az)
+    if an < 1e-9 or not math.isfinite(an):
+        aw, ax, ay, az = 1.0, 0.0, 0.0, 0.0
+    else:
+        inv_an = 1.0 / an
+        aw, ax, ay, az = aw * inv_an, ax * inv_an, ay * inv_an, az * inv_an
+
+    bw, bx, by, bz = float(q1[0]), float(q1[1]), float(q1[2]), float(q1[3])
+    bn = math.sqrt(bw * bw + bx * bx + by * by + bz * bz)
+    if bn < 1e-9 or not math.isfinite(bn):
+        bw, bx, by, bz = 1.0, 0.0, 0.0, 0.0
+    else:
+        inv_bn = 1.0 / bn
+        bw, bx, by, bz = bw * inv_bn, bx * inv_bn, by * inv_bn, bz * inv_bn
+
+    dot = aw * bw + ax * bx + ay * by + az * bz
+    if dot < 0.0:
+        bw, bx, by, bz = -bw, -bx, -by, -bz
+        dot = -dot
+
+    if clamped_t <= 1e-7:
+        return (aw, ax, ay, az)
+    if clamped_t >= 1.0 - 1e-7:
+        return (bw, bx, by, bz)
+
+    if dot > 0.9995:
+        ow = aw + clamped_t * (bw - aw)
+        ox = ax + clamped_t * (bx - ax)
+        oy = ay + clamped_t * (by - ay)
+        oz = az + clamped_t * (bz - az)
+    else:
+        dot_c = max(-1.0, min(1.0, dot))
+        omega = math.acos(dot_c)
+        sin_omega = math.sin(omega)
+        if abs(sin_omega) < 1e-8:
+            ow = aw + clamped_t * (bw - aw)
+            ox = ax + clamped_t * (bx - ax)
+            oy = ay + clamped_t * (by - ay)
+            oz = az + clamped_t * (bz - az)
+        else:
+            w0 = math.sin((1.0 - clamped_t) * omega) / sin_omega
+            w1 = math.sin(clamped_t * omega) / sin_omega
+            ow = w0 * aw + w1 * bw
+            ox = w0 * ax + w1 * bx
+            oy = w0 * ay + w1 * by
+            oz = w0 * az + w1 * bz
+
+    on = math.sqrt(ow * ow + ox * ox + oy * oy + oz * oz)
+    if on < 1e-9 or not math.isfinite(on):
+        return IDENTITY_QUAT
+    inv_on = 1.0 / on
+    return (ow * inv_on, ox * inv_on, oy * inv_on, oz * inv_on)
+
+
+def _quat_from_axis_angle(axis: np.ndarray, angle_rad: float) -> np.ndarray:
+    """Unit quaternion `[w, x, y, z]` representing rotation by `angle_rad` around `axis`."""
+    if abs(angle_rad) < 1e-8 or not math.isfinite(angle_rad):
+        return _IDENTITY_Q_NP.copy()
+    u = _vec_norm(axis, _WORLD_Y)
+    half = 0.5 * float(angle_rad)
+    s = math.sin(half)
+    return _quat_normalize(
+        np.array(
+            [math.cos(half), float(u[0]) * s, float(u[1]) * s, float(u[2]) * s],
+            dtype=np.float64,
+        )
+    )
 
 
 def _clamp_quat_angle(q: np.ndarray, max_rad: float) -> np.ndarray:
@@ -452,6 +518,83 @@ _BIND_SOLE_HINGE: dict[str, np.ndarray] = {
     "rightFoot": _orth_unit(np.cross(_WORLD_Y, _BIND_SOLE_DIR["rightFoot"]), _BIND_SOLE_DIR["rightFoot"]),
 }
 
+# Limb bone -> MediaPipe landmark endpoint pairs used for visibility gating (< 0.55)
+_LIMB_BONE_ENDPOINTS: dict[str, tuple[int, int]] = {
+    "leftShoulder": (LEFT_SHOULDER, LEFT_ELBOW),
+    "leftArm": (LEFT_SHOULDER, LEFT_ELBOW),
+    "leftForeArm": (LEFT_ELBOW, LEFT_WRIST),
+    "leftHand": (LEFT_WRIST, LEFT_INDEX),
+    "rightShoulder": (RIGHT_SHOULDER, RIGHT_ELBOW),
+    "rightArm": (RIGHT_SHOULDER, RIGHT_ELBOW),
+    "rightForeArm": (RIGHT_ELBOW, RIGHT_WRIST),
+    "rightHand": (RIGHT_WRIST, RIGHT_INDEX),
+    "leftUpLeg": (LEFT_HIP, LEFT_KNEE),
+    "leftLeg": (LEFT_KNEE, LEFT_ANKLE),
+    "leftFoot": (LEFT_ANKLE, LEFT_FOOT_INDEX),
+    "rightUpLeg": (RIGHT_HIP, RIGHT_KNEE),
+    "rightLeg": (RIGHT_KNEE, RIGHT_ANKLE),
+    "rightFoot": (RIGHT_ANKLE, RIGHT_FOOT_INDEX),
+}
+_LEG_BONES: frozenset[str] = frozenset(
+    {"leftUpLeg", "leftLeg", "leftFoot", "rightUpLeg", "rightLeg", "rightFoot"}
+)
+_ARM_BONES: frozenset[str] = frozenset(
+    {
+        "leftShoulder",
+        "leftArm",
+        "leftForeArm",
+        "leftHand",
+        "rightShoulder",
+        "rightArm",
+        "rightForeArm",
+        "rightHand",
+    }
+)
+
+# Neutral fallback local quaternions for occluded limbs:
+# - Legs: exact Dancer.qml grounded neutral standing stance
+# - Arms: natural relaxed A-pose (matching CharacterScene.qml idle stance)
+_NEUTRAL_FALLBACK_LOCAL_Q: dict[str, np.ndarray] = {
+    "leftShoulder": _quat_mul(
+        _BIND_LOCAL_Q["leftShoulder"], _quat_from_axis_angle(_WORLD_X, math.radians(6.0))
+    ),
+    "leftArm": _quat_mul(
+        _BIND_LOCAL_Q["leftArm"],
+        _quat_mul(
+            _quat_from_axis_angle(_WORLD_X, math.radians(64.0)),
+            _quat_from_axis_angle(_WORLD_Z, math.radians(4.0)),
+        ),
+    ),
+    "leftForeArm": _quat_mul(
+        _BIND_LOCAL_Q["leftForeArm"], _quat_from_axis_angle(_WORLD_Z, math.radians(14.0))
+    ),
+    "leftHand": _BIND_LOCAL_Q["leftHand"].copy(),
+    "rightShoulder": _quat_mul(
+        _BIND_LOCAL_Q["rightShoulder"], _quat_from_axis_angle(_WORLD_X, math.radians(6.0))
+    ),
+    "rightArm": _quat_mul(
+        _BIND_LOCAL_Q["rightArm"],
+        _quat_mul(
+            _quat_from_axis_angle(_WORLD_X, math.radians(64.0)),
+            _quat_from_axis_angle(_WORLD_Z, math.radians(-4.0)),
+        ),
+    ),
+    "rightForeArm": _quat_mul(
+        _BIND_LOCAL_Q["rightForeArm"], _quat_from_axis_angle(_WORLD_Z, math.radians(-14.0))
+    ),
+    "rightHand": _BIND_LOCAL_Q["rightHand"].copy(),
+    "leftUpLeg": _BIND_LOCAL_Q["leftUpLeg"].copy(),
+    "leftLeg": _BIND_LOCAL_Q["leftLeg"].copy(),
+    "leftFoot": _BIND_LOCAL_Q["leftFoot"].copy(),
+    "rightUpLeg": _BIND_LOCAL_Q["rightUpLeg"].copy(),
+    "rightLeg": _BIND_LOCAL_Q["rightLeg"].copy(),
+    "rightFoot": _BIND_LOCAL_Q["rightFoot"].copy(),
+}
+
+# Forward Z-depth gain countering monocular depth flattening during chest claps
+_ARM_FORWARD_Z_GAIN: float = 1.30
+_LIMB_VISIBILITY_GATE_THRESHOLD: float = 0.55
+
 
 # ---------------------------------------------------------------------------
 # Temporal Filtering & Data Structures
@@ -464,6 +607,7 @@ class KinematicsSmoothingConfig:
 
     enabled: bool = True
     visibility_threshold: float = 0.5
+    limb_visibility_threshold: float = _LIMB_VISIBILITY_GATE_THRESHOLD
     min_visibility_blend: float = 0.15
     one_euro_min_cutoff_xy: float = 1.6
     one_euro_min_cutoff_z: float = 0.75
@@ -827,6 +971,283 @@ def blend_pose_frames(
     )
 
 
+def _sanitize_vec3(
+    pos: Sequence[float] | Any,
+    fallback: Vec3Tuple = BIND_HIPS_POSITION_CM,
+) -> Vec3Tuple:
+    """Return a finite 3-float tuple, falling back safely on missing or non-finite values."""
+    try:
+        x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
+    except (TypeError, ValueError, IndexError):
+        return fallback
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return fallback
+    return (x, y, z)
+
+
+def _sanitize_quat(
+    q: Sequence[float] | Any,
+    fallback: QuatTuple = IDENTITY_QUAT,
+) -> QuatTuple:
+    """Normalize a `(w, x, y, z)` sequence into a finite unit 4-float tuple."""
+    try:
+        w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    except (TypeError, ValueError, IndexError):
+        return fallback
+    if not (math.isfinite(w) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return fallback
+    norm_sq = w * w + x * x + y * y + z * z
+    if norm_sq <= 1e-8:
+        return fallback
+    inv_norm = 1.0 / math.sqrt(norm_sq)
+    return (w * inv_norm, x * inv_norm, y * inv_norm, z * inv_norm)
+
+
+def serialize_pose_frame_json(frame: PoseFrame) -> str:
+    """Serialize a single `PoseFrame` into the compact JSON payload expected by `applyPoseJson`."""
+    rx, ry, rz = _sanitize_vec3(frame.root_position, BIND_HIPS_POSITION_CM)
+    rotations: dict[str, list[float]] = {}
+    jrots = frame.joint_rotations
+    for joint_name in JOINT_NAMES:
+        bind_q = BIND_LOCAL_QUATERNIONS[joint_name]
+        w, x, y, z = _sanitize_quat(jrots.get(joint_name, bind_q), fallback=bind_q)
+        rotations[joint_name] = [
+            round(w, 5),
+            round(x, 5),
+            round(y, 5),
+            round(z, 5),
+        ]
+    return json.dumps(
+        {
+            "hipsPosition": [round(rx, 4), round(ry, 4), round(rz, 4)],
+            "rotations": rotations,
+        },
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _slerp_quat_arrays(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
+    """Vectorized shortest-path SLERP between unit quaternion arrays of shape `(..., 4)`."""
+    clamped_t = max(0.0, min(1.0, float(t)))
+    if clamped_t <= 1e-7:
+        return q0.copy()
+    if clamped_t >= 1.0 - 1e-7:
+        return q1.copy()
+
+    dots = np.sum(q0 * q1, axis=-1, keepdims=True)
+    q1_aligned = np.where(dots < 0.0, -q1, q1)
+    abs_dots = np.clip(np.abs(dots), -1.0, 1.0)
+
+    near_mask = abs_dots > 0.9995
+    safe_dots = np.where(near_mask, 0.0, abs_dots)
+    omega = np.arccos(safe_dots)
+    sin_omega = np.sin(omega)
+    small_sin = np.abs(sin_omega) < 1e-8
+    safe_sin = np.where(small_sin, 1.0, sin_omega)
+
+    w0 = np.sin((1.0 - clamped_t) * omega) / safe_sin
+    w1 = np.sin(clamped_t * omega) / safe_sin
+
+    slerp_out = w0 * q0 + w1 * q1_aligned
+    lerp_out = q0 + clamped_t * (q1_aligned - q0)
+    out = np.where(near_mask | small_sin, lerp_out, slerp_out)
+
+    norms = np.linalg.norm(out, axis=-1, keepdims=True)
+    safe_norms = np.where(norms > 1e-9, norms, 1.0)
+    return out / safe_norms
+
+
+def extract_pose_arrays(frames: Sequence[PoseFrame]) -> tuple[np.ndarray, np.ndarray]:
+    """Pack precomputed `PoseFrame`s into sanitized `(T, 3)` roots and `(T, J, 4)` unit quats."""
+    num_frames = len(frames)
+    num_joints = len(JOINT_NAMES)
+    if num_frames == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0, num_joints, 4), dtype=np.float64),
+        )
+
+    roots = np.empty((num_frames, 3), dtype=np.float64)
+    quats = np.empty((num_frames, num_joints, 4), dtype=np.float64)
+    bind_root = BIND_HIPS_POSITION_CM
+    bind_quats = tuple(BIND_LOCAL_QUATERNIONS[j] for j in JOINT_NAMES)
+    joint_names = JOINT_NAMES
+
+    for i, frame in enumerate(frames):
+        rx, ry, rz = _sanitize_vec3(frame.root_position, bind_root)
+        roots[i, 0] = rx
+        roots[i, 1] = ry
+        roots[i, 2] = rz
+
+        jrots = frame.joint_rotations
+        for j_idx, j_name in enumerate(joint_names):
+            q = jrots.get(j_name)
+            if q is None:
+                quats[i, j_idx] = bind_quats[j_idx]
+            else:
+                try:
+                    quats[i, j_idx, 0] = float(q[0])
+                    quats[i, j_idx, 1] = float(q[1])
+                    quats[i, j_idx, 2] = float(q[2])
+                    quats[i, j_idx, 3] = float(q[3])
+                except (TypeError, ValueError, IndexError):
+                    quats[i, j_idx] = bind_quats[j_idx]
+
+    bind_q_arr = np.array(bind_quats, dtype=np.float64)[None, :, :]
+    finite_mask = np.all(np.isfinite(quats), axis=-1, keepdims=True)
+    norms = np.linalg.norm(np.where(finite_mask, quats, 0.0), axis=-1, keepdims=True)
+    valid_mask = finite_mask & (norms > 1e-8)
+    safe_norms = np.where(valid_mask, norms, 1.0)
+    quats = np.where(valid_mask, quats / safe_norms, bind_q_arr)
+    return roots, quats
+
+
+def smooth_pose_arrays(
+    raw_roots: np.ndarray,
+    raw_quats: np.ndarray,
+    *,
+    fps: float = 30.0,
+    config: KinematicsSmoothingConfig | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Smooth precomputed `(T, 3)` root & `(T, J, 4)` quaternion arrays without re-parsing landmarks."""
+    num_frames = int(raw_roots.shape[0])
+    if num_frames <= 1:
+        return raw_roots.copy(), raw_quats.copy()
+
+    cfg = config or KinematicsSmoothingConfig()
+    dt = 1.0 / max(1.0, float(fps))
+    root_fx = _OneEuroScalarFilter(cfg.root_min_cutoff_xy, cfg.root_beta, cfg.one_euro_d_cutoff)
+    root_fy = _OneEuroScalarFilter(cfg.root_min_cutoff_xy, cfg.root_beta, cfg.one_euro_d_cutoff)
+    root_fz = _OneEuroScalarFilter(cfg.root_min_cutoff_z, cfg.root_beta, cfg.one_euro_d_cutoff)
+    rot_alpha = max(0.05, min(1.0, float(cfg.rotation_slerp_alpha)))
+
+    smooth_roots = np.empty_like(raw_roots)
+    smooth_quats = np.empty_like(raw_quats)
+    smooth_quats[0] = raw_quats[0]
+
+    for i in range(num_frames):
+        smooth_roots[i, 0] = root_fx.filter(float(raw_roots[i, 0]), dt)
+        smooth_roots[i, 1] = root_fy.filter(float(raw_roots[i, 1]), dt)
+        smooth_roots[i, 2] = root_fz.filter(float(raw_roots[i, 2]), dt)
+        if i > 0:
+            q_out = _slerp_quat_arrays(smooth_quats[i - 1], raw_quats[i], rot_alpha)
+            dots = np.sum(raw_quats[i] * q_out, axis=-1, keepdims=True)
+            smooth_quats[i] = np.where(dots < 0.0, -q_out, q_out)
+
+    return smooth_roots, smooth_quats
+
+
+def smooth_pose_frames(
+    raw_frames: Sequence[PoseFrame],
+    *,
+    fps: float = 30.0,
+    config: KinematicsSmoothingConfig | None = None,
+) -> list[PoseFrame]:
+    """Smooth precomputed `PoseFrame`s directly in pose space without re-parsing landmarks."""
+    if len(raw_frames) <= 1:
+        return list(raw_frames)
+    raw_roots, raw_quats = extract_pose_arrays(raw_frames)
+    smooth_roots, smooth_quats = smooth_pose_arrays(raw_roots, raw_quats, fps=fps, config=config)
+    roots_list = smooth_roots.tolist()
+    quats_list = smooth_quats.tolist()
+    joint_names = JOINT_NAMES
+    return [
+        PoseFrame(
+            root_position=(float(roots_list[i][0]), float(roots_list[i][1]), float(roots_list[i][2])),
+            joint_rotations={
+                j_name: (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+                for j_name, q in zip(joint_names, quats_list[i])
+            },
+            landmarks_3d=raw_frames[i].landmarks_3d,
+        )
+        for i in range(len(raw_frames))
+    ]
+
+
+def build_pose_json_cache_from_arrays(
+    raw_arrays: tuple[np.ndarray, np.ndarray],
+    smooth_arrays: tuple[np.ndarray, np.ndarray] | None = None,
+    *,
+    smoothing_factor: float = 0.0,
+    fps: float = 30.0,
+) -> list[str]:
+    """Build per-frame serialized JSON pose strings from cached raw & smoothed rig arrays."""
+    raw_roots, raw_quats = raw_arrays
+    num_frames = int(raw_roots.shape[0])
+    if num_frames == 0:
+        return []
+
+    s = max(0.0, min(1.0, float(smoothing_factor)))
+    if s <= 1e-6 or num_frames == 1:
+        out_roots = raw_roots
+        out_quats = raw_quats
+    else:
+        if smooth_arrays is not None and int(smooth_arrays[0].shape[0]) == num_frames:
+            sm_roots, sm_quats = smooth_arrays
+        else:
+            sm_roots, sm_quats = smooth_pose_arrays(raw_roots, raw_quats, fps=fps)
+
+        if s >= 1.0 - 1e-6:
+            out_roots = sm_roots.copy()
+            out_quats = sm_quats.copy()
+        else:
+            out_roots = raw_roots + (sm_roots - raw_roots) * s
+            out_quats = _slerp_quat_arrays(raw_quats, sm_quats, s)
+
+        if s > 0.5:
+            # Gentle continuity damping (72 -> 26 Hz) baked into cache so playback stays O(1).
+            t_high = (s - 0.5) / 0.5
+            rate = 72.0 - 46.0 * t_high
+            dt = 1.0 / max(1.0, float(fps))
+            damp = 1.0 - math.exp(-dt * rate)
+            for i in range(1, num_frames):
+                out_roots[i] = out_roots[i - 1] + damp * (out_roots[i] - out_roots[i - 1])
+                out_quats[i] = _slerp_quat_arrays(out_quats[i - 1], out_quats[i], damp)
+
+    roots_list = np.round(out_roots, 4).tolist()
+    quats_list = np.round(out_quats, 5).tolist()
+    dumps = json.dumps
+    joint_names = JOINT_NAMES
+    return [
+        dumps(
+            {
+                "hipsPosition": roots_list[i],
+                "rotations": dict(zip(joint_names, quats_list[i])),
+            },
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        for i in range(num_frames)
+    ]
+
+
+def build_pose_json_cache(
+    raw_frames: Sequence[PoseFrame],
+    smoothed_frames: Sequence[PoseFrame] | None = None,
+    *,
+    smoothing_factor: float = 0.0,
+    fps: float = 30.0,
+) -> list[str]:
+    """Precompute serialized JSON pose strings (`list[str]`) from precomputed `PoseFrame`s."""
+    if not raw_frames:
+        return []
+    raw_arrays = extract_pose_arrays(raw_frames)
+    smooth_arrays: tuple[np.ndarray, np.ndarray] | None = None
+    if (
+        smoothed_frames is not None
+        and len(smoothed_frames) == len(raw_frames)
+        and smoothed_frames is not raw_frames
+    ):
+        smooth_arrays = extract_pose_arrays(smoothed_frames)
+    return build_pose_json_cache_from_arrays(
+        raw_arrays,
+        smooth_arrays,
+        smoothing_factor=smoothing_factor,
+        fps=fps,
+    )
+
+
 def _resolve_point_visibility(
     point: Sequence[Any],
     frame_visibilities: Sequence[float] | None,
@@ -1070,6 +1491,70 @@ def _compute_fk_lowest_sole_rel_hips_y(
     return min(l_heel_y, l_toe_y, r_heel_y, r_toe_y)
 
 
+def _extract_frame_visibilities(
+    landmarks_33x3: Sequence[Sequence[float]],
+    frame_visibilities: Sequence[float] | None = None,
+) -> list[float] | None:
+    """Extract 33 per-landmark visibilities when explicitly supplied or embedded as 4th coord."""
+    if frame_visibilities is not None and len(frame_visibilities) >= 33:
+        out: list[float] = []
+        for idx in range(33):
+            raw = float(frame_visibilities[idx])
+            out.append(max(0.0, min(1.0, raw)) if math.isfinite(raw) else 0.0)
+        return out
+    if landmarks_33x3 and len(landmarks_33x3) >= 33 and len(landmarks_33x3[0]) >= 4:
+        out = []
+        for idx in range(33):
+            pt = landmarks_33x3[idx]
+            raw = float(pt[3]) if len(pt) >= 4 else 1.0
+            out.append(max(0.0, min(1.0, raw)) if math.isfinite(raw) else 0.0)
+        return out
+    return None
+
+
+def _recompute_world_quats(local_q: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Forward-propagate parent-local quaternions into world quaternions in topological order."""
+    world_q: dict[str, np.ndarray] = {}
+    for bone_name in JOINT_NAMES:
+        parent_name = BONE_PARENTS[bone_name]
+        if parent_name is None:
+            world_q[bone_name] = _quat_normalize(local_q[bone_name])
+        else:
+            world_q[bone_name] = _quat_mul(world_q[parent_name], local_q[bone_name])
+    return world_q
+
+
+def _apply_arm_forward_z_gain(
+    pts: np.ndarray,
+    shoulder_center: np.ndarray,
+    chest_fwd: np.ndarray,
+    gain: float = _ARM_FORWARD_Z_GAIN,
+) -> np.ndarray:
+    """Boost forward Z-depth offsets of elbows/wrists/hands relative to shoulder midpoint."""
+    if gain <= 1.0 + 1e-6:
+        return pts
+    boosted = pts.copy()
+    extra = float(gain) - 1.0
+
+    for elbow_idx in (LEFT_ELBOW, RIGHT_ELBOW):
+        fwd = float(np.dot(pts[elbow_idx] - shoulder_center, chest_fwd))
+        if fwd > 0.0:
+            boosted[elbow_idx] = pts[elbow_idx] + (extra * fwd) * chest_fwd
+
+    for wrist_idx, hand_children in (
+        (LEFT_WRIST, (LEFT_INDEX, LEFT_PINKY, LEFT_THUMB)),
+        (RIGHT_WRIST, (RIGHT_INDEX, RIGHT_PINKY, RIGHT_THUMB)),
+    ):
+        fwd = float(np.dot(pts[wrist_idx] - shoulder_center, chest_fwd))
+        if fwd > 0.0:
+            shift = (extra * fwd) * chest_fwd
+            boosted[wrist_idx] = pts[wrist_idx] + shift
+            for child_idx in hand_children:
+                boosted[child_idx] = pts[child_idx] + shift
+
+    return boosted
+
+
 class SkeletonKinematics:
     """Headless solver mapping 33 MediaPipe 3D landmarks -> Mixamo Dancer local joint quaternions."""
 
@@ -1081,10 +1566,22 @@ class SkeletonKinematics:
         self.torso_height_cm = float(torso_height_cm)
         self.smoothing_config = smoothing_config or KinematicsSmoothingConfig()
 
-    def landmarks_frame_to_pose(self, landmarks_33x3: Sequence[Sequence[float]]) -> PoseFrame:
+    def landmarks_frame_to_pose(
+        self,
+        landmarks_33x3: Sequence[Sequence[float]],
+        visibilities: Sequence[float] | None = None,
+    ) -> PoseFrame:
         """Convert one `(33, 3)` MediaPipe world frame into Mixamo root cm position & local quaternions."""
         if len(landmarks_33x3) < 33:
             raise ValueError(f"Expected 33 landmarks, got {len(landmarks_33x3)}")
+
+        frame_vis = _extract_frame_visibilities(landmarks_33x3, visibilities)
+        limb_vis_thresh = float(self.smoothing_config.limb_visibility_threshold)
+
+        def _pair_visible(idx_a: int, idx_b: int) -> bool:
+            if frame_vis is None:
+                return True
+            return frame_vis[idx_a] >= limb_vis_thresh and frame_vis[idx_b] >= limb_vis_thresh
 
         raw_pts: tuple[Vec3Tuple, ...] = tuple(
             (
@@ -1102,6 +1599,7 @@ class SkeletonKinematics:
         hip_center = 0.5 * (pts[LEFT_HIP] + pts[RIGHT_HIP])
         shoulder_center = 0.5 * (pts[LEFT_SHOULDER] + pts[RIGHT_SHOULDER])
         torso_vec = shoulder_center - hip_center
+        torso_len = max(0.25, min(0.85, float(np.linalg.norm(torso_vec))))
         torso_up = _vec_norm(torso_vec, _WORLD_Y)
 
         pelvis_left = pts[LEFT_HIP] - pts[RIGHT_HIP]
@@ -1124,79 +1622,171 @@ class SkeletonKinematics:
             "spine2": _quat_mul(dq_chest, _BIND_WORLD_Q["spine2"]),
         }
 
-        # 2. Neck & Head gaze/ear frame (clamped relative to Spine2 to prevent extreme twists)
-        ear_mid = 0.5 * (pts[LEFT_EAR] + pts[RIGHT_EAR])
-        head_left_vec = pts[LEFT_EAR] - pts[RIGHT_EAR]
-        if float(np.linalg.norm(head_left_vec)) < 1e-4:
-            head_left_vec = pts[LEFT_EYE] - pts[RIGHT_EYE]
-        head_left = _vec_norm(head_left_vec, r_chest_delta[:, 0])
+        x_chest = r_chest_delta[:, 0]
+        y_chest = r_chest_delta[:, 1]
+        z_chest = r_chest_delta[:, 2]
 
-        gaze_raw = pts[NOSE] - ear_mid
-        if float(np.linalg.norm(gaze_raw)) >= 1e-3:
-            z_head = _vec_norm(gaze_raw, r_chest_delta[:, 2])
-            y_head_gaze = _vec_norm(np.cross(z_head, head_left), torso_up)
-            neck_axis = _vec_norm(ear_mid - shoulder_center, torso_up)
-            y_head = _vec_norm(0.75 * y_head_gaze + 0.25 * neck_axis, torso_up)
-            x_head = _vec_norm(np.cross(y_head, z_head), head_left)
-            z_head = _vec_norm(np.cross(x_head, y_head), r_chest_delta[:, 2])
-            dq_head_raw = _mat3_to_quat(np.column_stack((x_head, y_head, z_head)))
+        # 2. Neck & Head: calibrated cranial basis (ear-to-ear yaw/roll + level-calibrated pitch)
+        ear_mid = 0.5 * (pts[LEFT_EAR] + pts[RIGHT_EAR])
+        eye_mid = 0.5 * (pts[LEFT_EYE] + pts[RIGHT_EYE])
+        ear_left_vec = pts[LEFT_EAR] - pts[RIGHT_EAR]
+        eye_left_vec = pts[LEFT_EYE] - pts[RIGHT_EYE]
+        ear_span = float(np.linalg.norm(ear_left_vec))
+        eye_span = float(np.linalg.norm(eye_left_vec))
+
+        if ear_span >= 1e-3 and eye_span >= 1e-3:
+            head_left = _vec_norm(
+                0.75 * (ear_left_vec / ear_span) + 0.25 * (eye_left_vec / eye_span),
+                x_chest,
+            )
+        elif ear_span >= 1e-3:
+            head_left = _vec_norm(ear_left_vec, x_chest)
+        elif eye_span >= 1e-3:
+            head_left = _vec_norm(eye_left_vec, x_chest)
         else:
-            dq_head_raw = dq_chest.copy()
+            head_left = x_chest.copy()
+
+        # Build zero-pitch level cranial reference frame from ear-to-ear axis & vertical up
+        level_up_hint = _vec_norm(0.80 * _WORLD_Y + 0.20 * torso_up, _WORLD_Y)
+        y_level = _orth_unit(level_up_hint, head_left, fallback=y_chest)
+        z_level = _vec_norm(np.cross(head_left, y_level), z_chest)
+        x_level = _vec_norm(np.cross(y_level, z_level), head_left)
+
+        # Calibrated Frankfurt-plane face anchor (bridge between eye midpoint & nose tip)
+        # sits level with ear_mid when looking straight ahead, avoiding MediaPipe nose drop.
+        if eye_span >= 1e-3:
+            face_anchor = 0.58 * eye_mid + 0.42 * pts[NOSE]
+            neutral_pitch_bias = math.radians(0.0)
+        else:
+            face_anchor = pts[NOSE]
+            neutral_pitch_bias = math.radians(-11.0)
+
+        face_vec = face_anchor - ear_mid
+        if float(np.linalg.norm(face_vec)) >= 1e-3:
+            fwd_comp = float(np.dot(face_vec, z_level))
+            up_comp = float(np.dot(face_vec, y_level))
+            if fwd_comp > 1e-4:
+                raw_pitch = math.atan2(up_comp, fwd_comp) - neutral_pitch_bias
+                # Mild asymmetric anatomical pitch clamp: chin up (+38 deg), chin down (-32 deg)
+                head_pitch = max(math.radians(-32.0), min(math.radians(38.0), raw_pitch))
+            else:
+                head_pitch = 0.0
+        else:
+            head_pitch = 0.0
+
+        cos_p = math.cos(head_pitch)
+        sin_p = math.sin(head_pitch)
+        z_head = _vec_norm(cos_p * z_level + sin_p * y_level, z_level)
+        y_head = _vec_norm(-sin_p * z_level + cos_p * y_level, y_level)
+        dq_head_raw = _mat3_to_quat(np.column_stack((x_level, y_head, z_head)))
 
         rel_head = _clamp_quat_angle(_quat_mul(_quat_conj(dq_chest), dq_head_raw), math.radians(55.0))
         dq_head = _quat_mul(dq_chest, rel_head)
-        dq_neck = _quat_slerp_shortest(dq_chest, dq_head, 0.45)
+        dq_neck = _quat_slerp_shortest(dq_chest, dq_head, 0.42)
 
         q_world["neck"] = _quat_mul(dq_neck, _BIND_WORLD_Q["neck"])
         q_world["head"] = _quat_mul(dq_head, _BIND_WORLD_Q["head"])
 
-        # 3. Clavicles (LeftShoulder / RightShoulder) tracking shoulder shimmers & shrugs
+        # 3 & 4. Clavicles (LeftShoulder / RightShoulder) + Arms (Arm -> ForeArm -> Hand)
+        # Apply forward Z-depth gain (~1.30x) on elbows/wrists relative to shoulder_center
+        # to counter MediaPipe monocular depth flattening during forward chest claps.
+        arm_pts = _apply_arm_forward_z_gain(pts, shoulder_center, z_chest, gain=_ARM_FORWARD_Z_GAIN)
         half_sh_w = max(0.08, 0.5 * float(np.linalg.norm(shoulder_left)))
-        y_chest = r_chest_delta[:, 1]
-        clav_drop_ratio = abs(float(_BIND_WORLD_DIR["leftShoulder"][1]) / max(0.1, abs(float(_BIND_WORLD_DIR["leftShoulder"][0]))))
-        clav_origin = shoulder_center + (clav_drop_ratio * half_sh_w) * y_chest
+        # Offset MediaPipe's high acromion shoulder landmark ~4% torso length down to the
+        # glenohumeral ball-joint center so horizontal arms map cleanly with zero droop.
+        sh_socket_drop = 0.04 * torso_len * y_chest
 
-        l_clav_target = _vec_norm(pts[LEFT_SHOULDER] - clav_origin, r_chest_delta @ _BIND_WORLD_DIR["leftShoulder"])
-        r_clav_target = _vec_norm(pts[RIGHT_SHOULDER] - clav_origin, r_chest_delta @ _BIND_WORLD_DIR["rightShoulder"])
-
-        l_clav_swing = _clamp_quat_angle(
-            _quat_from_two_vectors(r_chest_delta @ _BIND_WORLD_DIR["leftShoulder"], l_clav_target),
-            math.radians(22.0),
-        )
-        r_clav_swing = _clamp_quat_angle(
-            _quat_from_two_vectors(r_chest_delta @ _BIND_WORLD_DIR["rightShoulder"], r_clav_target),
-            math.radians(22.0),
-        )
-        dq_l_shoulder = _quat_mul(_quat_slerp_shortest(_IDENTITY_Q_NP, l_clav_swing, 0.65), dq_chest)
-        dq_r_shoulder = _quat_mul(_quat_slerp_shortest(_IDENTITY_Q_NP, r_clav_swing, 0.65), dq_chest)
-
-        q_world["leftShoulder"] = _quat_mul(dq_l_shoulder, _BIND_WORLD_Q["leftShoulder"])
-        q_world["rightShoulder"] = _quat_mul(dq_r_shoulder, _BIND_WORLD_Q["rightShoulder"])
-
-        # 4. Left & Right Arm Chains (Arm -> ForeArm -> Hand) with elbow pole-plane twist control
-        u_l_arm = _vec_norm(pts[LEFT_ELBOW] - pts[LEFT_SHOULDER], _WORLD_DOWN)
-        u_l_fore = _vec_norm(pts[LEFT_WRIST] - pts[LEFT_ELBOW], u_l_arm)
-        dq_l_arm, dq_l_fore, h_l_fore = _solve_two_bone_limb(
-            "leftArm", "leftForeArm", u_l_arm, u_l_fore, r_chest_delta, is_leg=False
-        )
-        q_world["leftArm"] = _quat_mul(dq_l_arm, _BIND_WORLD_Q["leftArm"])
-        q_world["leftForeArm"] = _quat_mul(dq_l_fore, _BIND_WORLD_Q["leftForeArm"])
-
-        u_r_arm = _vec_norm(pts[RIGHT_ELBOW] - pts[RIGHT_SHOULDER], _WORLD_DOWN)
-        u_r_fore = _vec_norm(pts[RIGHT_WRIST] - pts[RIGHT_ELBOW], u_r_arm)
-        dq_r_arm, dq_r_fore, h_r_fore = _solve_two_bone_limb(
-            "rightArm", "rightForeArm", u_r_arm, u_r_fore, r_chest_delta, is_leg=False
-        )
-        q_world["rightArm"] = _quat_mul(dq_r_arm, _BIND_WORLD_Q["rightArm"])
-        q_world["rightForeArm"] = _quat_mul(dq_r_fore, _BIND_WORLD_Q["rightForeArm"])
-
-        # Hands: align smoothly from wrist -> index/pinky midpoint with anatomical wrist-bend limit
-        for side, wrist_idx, idx_idx, pinky_idx, u_fore, h_fore in (
-            ("leftHand", LEFT_WRIST, LEFT_INDEX, LEFT_PINKY, u_l_fore, h_l_fore),
-            ("rightHand", RIGHT_WRIST, RIGHT_INDEX, RIGHT_PINKY, u_r_fore, h_r_fore),
+        for (
+            sign_x,
+            sh_bone,
+            arm_bone,
+            fore_bone,
+            hand_bone,
+            sh_idx,
+            elbow_idx,
+            wrist_idx,
+            idx_idx,
+            pinky_idx,
+        ) in (
+            (
+                1.0,
+                "leftShoulder",
+                "leftArm",
+                "leftForeArm",
+                "leftHand",
+                LEFT_SHOULDER,
+                LEFT_ELBOW,
+                LEFT_WRIST,
+                LEFT_INDEX,
+                LEFT_PINKY,
+            ),
+            (
+                -1.0,
+                "rightShoulder",
+                "rightArm",
+                "rightForeArm",
+                "rightHand",
+                RIGHT_SHOULDER,
+                RIGHT_ELBOW,
+                RIGHT_WRIST,
+                RIGHT_INDEX,
+                RIGHT_PINKY,
+            ),
         ):
-            v_idx = pts[idx_idx] - pts[wrist_idx]
-            v_pinky = pts[pinky_idx] - pts[wrist_idx]
+            side_out = sign_x * x_chest
+            sh_pivot = arm_pts[sh_idx] - sh_socket_drop
+            u_arm = _vec_norm(arm_pts[elbow_idx] - sh_pivot, _WORLD_DOWN)
+            u_fore = _vec_norm(arm_pts[wrist_idx] - arm_pts[elbow_idx], u_arm)
+
+            # Drive ~28% of upper-arm elevation (ramping from -25 deg through horizontal & overhead)
+            # and ~28% of forward protraction (plus chest-clap reach) onto the clavicle.
+            arm_up = max(-1.0, min(1.0, float(np.dot(u_arm, y_chest))))
+            arm_fwd = max(0.0, min(1.0, float(np.dot(u_arm, z_chest))))
+            arm_elev_rad = math.asin(arm_up)
+            lift_span = max(0.0, arm_elev_rad - math.radians(-25.0))
+
+            sh_shimmer_y = float(np.dot(pts[sh_idx] - shoulder_center, y_chest))
+            shimmer_rad = max(
+                math.radians(-10.0),
+                min(math.radians(10.0), math.atan2(sh_shimmer_y, half_sh_w)),
+            )
+            clav_elev_rad = min(
+                math.radians(30.0),
+                0.28 * lift_span + 0.50 * shimmer_rad,
+            )
+
+            u_sh_to_wrist = _vec_norm(arm_pts[wrist_idx] - sh_pivot, u_arm)
+            wrist_fwd = max(0.0, float(np.dot(u_sh_to_wrist, z_chest)))
+            wrist_inward = max(0.0, -float(np.dot(u_sh_to_wrist, side_out)))
+            clap_protract_rad = (
+                math.radians(18.0)
+                * max(0.0, min(1.0, (wrist_fwd - 0.30) / 0.60))
+                * (0.5 + 0.5 * wrist_inward)
+            )
+            arm_protract_rad = math.asin(arm_fwd)
+            clav_protract_rad = min(
+                math.radians(26.0),
+                0.28 * arm_protract_rad + 0.40 * clap_protract_rad,
+            )
+
+            # Elevation rotates ±x_chest -> +y_chest around ±z_chest;
+            # Protraction rotates ±x_chest -> +z_chest around ∓y_chest.
+            q_clav_elev = _quat_from_axis_angle(sign_x * z_chest, clav_elev_rad)
+            q_clav_protract = _quat_from_axis_angle(-sign_x * y_chest, clav_protract_rad)
+            dq_shoulder = _quat_mul(q_clav_protract, _quat_mul(q_clav_elev, dq_chest))
+            q_world[sh_bone] = _quat_mul(dq_shoulder, _BIND_WORLD_Q[sh_bone])
+            r_shoulder_delta = _quat_to_mat3(dq_shoulder)
+
+            # Solve upper arm & forearm from the updated clavicle world orientation
+            dq_arm, dq_fore, h_fore = _solve_two_bone_limb(
+                arm_bone, fore_bone, u_arm, u_fore, r_shoulder_delta, is_leg=False
+            )
+            q_world[arm_bone] = _quat_mul(dq_arm, _BIND_WORLD_Q[arm_bone])
+            q_world[fore_bone] = _quat_mul(dq_fore, _BIND_WORLD_Q[fore_bone])
+
+            # Hand orientation aligned along wrist -> index/pinky midpoint
+            v_idx = arm_pts[idx_idx] - arm_pts[wrist_idx]
+            v_pinky = arm_pts[pinky_idx] - arm_pts[wrist_idx]
             len_idx = float(np.linalg.norm(v_idx))
             len_pinky = float(np.linalg.norm(v_pinky))
             if 0.01 < len_idx < 0.35 and 0.01 < len_pinky < 0.35:
@@ -1210,9 +1800,9 @@ class SkeletonKinematics:
             u_hand = _vec_norm(_quat_rotate(_quat_slerp_shortest(_IDENTITY_Q_NP, wrist_swing, 0.65), u_fore), u_fore)
             h_hand = _orth_unit(_quat_rotate(_quat_from_two_vectors(u_fore, u_hand), h_fore), u_hand, fallback=h_fore)
             dq_hand = _mat3_to_quat(
-                _delta_mat_from_axes(_BIND_WORLD_DIR[side], _BIND_HINGE_NORMAL[side], u_hand, h_hand)
+                _delta_mat_from_axes(_BIND_WORLD_DIR[hand_bone], _BIND_HINGE_NORMAL[hand_bone], u_hand, h_hand)
             )
-            q_world[side] = _quat_mul(dq_hand, _BIND_WORLD_Q[side])
+            q_world[hand_bone] = _quat_mul(dq_hand, _BIND_WORLD_Q[hand_bone])
 
         # 5. Left & Right Leg Chains (UpLeg -> Leg -> Foot) with knee pole-plane twist control
         u_l_thigh = _vec_norm(pts[LEFT_KNEE] - pts[LEFT_HIP], _WORLD_DOWN)
@@ -1257,39 +1847,37 @@ class SkeletonKinematics:
 
         # 6. Convert every world target rotation into parent-local space:
         #    Q_local,i = (Q_target,parent(i)^world)^-1 * Q_target,i^world
-        local_rotations: dict[str, QuatTuple] = {}
+        local_q_np: dict[str, np.ndarray] = {}
         for bone_name in JOINT_NAMES:
             parent_name = BONE_PARENTS[bone_name]
             if parent_name is None:
                 q_local = q_world[bone_name]
             else:
                 q_local = _quat_mul(_quat_conj(q_world[parent_name]), q_world[bone_name])
-            local_rotations[bone_name] = _to_quat_tuple(q_local)
+            local_q_np[bone_name] = _quat_normalize(q_local)
 
-        # 7. Floor grounding: lowest foot landmark (heel / foot_index) relative to hip center in meters -> cm,
-        #    calibrated to the Mixamo leg chain so the lowest boot stays planted squarely on y = 0.
-        lowest_foot_y_m = min(
-            float(pts[LEFT_HEEL, 1]),
-            float(pts[RIGHT_HEEL, 1]),
-            float(pts[LEFT_FOOT_INDEX, 1]),
-            float(pts[RIGHT_FOOT_INDEX, 1]),
-        )
-        mp_hip_to_floor_cm = (float(hip_center[1]) - lowest_foot_y_m) * 100.0
+        # Single-frame visibility gate fallback when visibility is present on this frame
+        legs_visible = True
+        if frame_vis is not None:
+            gated_any_leg = False
+            for bone_name, (ep_a, ep_b) in _LIMB_BONE_ENDPOINTS.items():
+                if not _pair_visible(ep_a, ep_b):
+                    local_q_np[bone_name] = _NEUTRAL_FALLBACK_LOCAL_Q[bone_name].copy()
+                    if bone_name in _LEG_BONES:
+                        gated_any_leg = True
+            if gated_any_leg:
+                legs_visible = False
+                q_world = _recompute_world_quats(local_q_np)
+                dq_feet["leftFoot"] = _quat_mul(q_world["leftFoot"], _quat_conj(_BIND_WORLD_Q["leftFoot"]))
+                dq_feet["rightFoot"] = _quat_mul(q_world["rightFoot"], _quat_conj(_BIND_WORLD_Q["rightFoot"]))
 
-        l_chain_m = (
-            float(np.linalg.norm(pts[LEFT_KNEE] - pts[LEFT_HIP]))
-            + float(np.linalg.norm(pts[LEFT_ANKLE] - pts[LEFT_KNEE]))
-            + max(0.025, float(pts[LEFT_ANKLE, 1]) - min(float(pts[LEFT_HEEL, 1]), float(pts[LEFT_FOOT_INDEX, 1])))
-        )
-        r_chain_m = (
-            float(np.linalg.norm(pts[RIGHT_KNEE] - pts[RIGHT_HIP]))
-            + float(np.linalg.norm(pts[RIGHT_ANKLE] - pts[RIGHT_KNEE]))
-            + max(0.025, float(pts[RIGHT_ANKLE, 1]) - min(float(pts[RIGHT_HEEL, 1]), float(pts[RIGHT_FOOT_INDEX, 1])))
-        )
-        subject_leg_cm = max(60.0, min(130.0, 50.0 * (l_chain_m + r_chain_m)))
-        leg_scale = BIND_HIPS_POSITION_CM[1] / subject_leg_cm if subject_leg_cm > 1e-3 else 1.0
-        leg_scale = max(0.75, min(1.40, leg_scale))
+        local_rotations: dict[str, QuatTuple] = {
+            bone_name: _to_quat_tuple(local_q_np[bone_name])
+            for bone_name in JOINT_NAMES
+        }
 
+        # 7. Floor grounding: lowest foot landmark relative to hip center (cm) blended with
+        #    exact FK sole clearance (pure FK grounding when legs/feet are visibility-gated).
         fk_lowest_sole_y = _compute_fk_lowest_sole_rel_hips_y(
             q_world,
             dq_feet["leftFoot"],
@@ -1297,11 +1885,36 @@ class SkeletonKinematics:
         )
         fk_grounded_y = -fk_lowest_sole_y
 
-        if 25.0 <= mp_hip_to_floor_cm <= 135.0:
-            scaled_mp_y = mp_hip_to_floor_cm * leg_scale
-            # Blend metric landmark height with exact FK sole clearance and prevent floor penetration
-            hips_pos_y = max(fk_grounded_y, 0.55 * scaled_mp_y + 0.45 * fk_grounded_y)
+        if legs_visible:
+            lowest_foot_y_m = min(
+                float(pts[LEFT_HEEL, 1]),
+                float(pts[RIGHT_HEEL, 1]),
+                float(pts[LEFT_FOOT_INDEX, 1]),
+                float(pts[RIGHT_FOOT_INDEX, 1]),
+            )
+            mp_hip_to_floor_cm = (float(hip_center[1]) - lowest_foot_y_m) * 100.0
+
+            l_chain_m = (
+                float(np.linalg.norm(pts[LEFT_KNEE] - pts[LEFT_HIP]))
+                + float(np.linalg.norm(pts[LEFT_ANKLE] - pts[LEFT_KNEE]))
+                + max(0.025, float(pts[LEFT_ANKLE, 1]) - min(float(pts[LEFT_HEEL, 1]), float(pts[LEFT_FOOT_INDEX, 1])))
+            )
+            r_chain_m = (
+                float(np.linalg.norm(pts[RIGHT_KNEE] - pts[RIGHT_HIP]))
+                + float(np.linalg.norm(pts[RIGHT_ANKLE] - pts[RIGHT_KNEE]))
+                + max(0.025, float(pts[RIGHT_ANKLE, 1]) - min(float(pts[RIGHT_HEEL, 1]), float(pts[RIGHT_FOOT_INDEX, 1])))
+            )
+            subject_leg_cm = max(60.0, min(130.0, 50.0 * (l_chain_m + r_chain_m)))
+            leg_scale = BIND_HIPS_POSITION_CM[1] / subject_leg_cm if subject_leg_cm > 1e-3 else 1.0
+            leg_scale = max(0.75, min(1.40, leg_scale))
+
+            if 25.0 <= mp_hip_to_floor_cm <= 135.0:
+                scaled_mp_y = mp_hip_to_floor_cm * leg_scale
+                hips_pos_y = max(fk_grounded_y, 0.55 * scaled_mp_y + 0.45 * fk_grounded_y)
+            else:
+                hips_pos_y = fk_grounded_y
         else:
+            leg_scale = 1.0
             hips_pos_y = fk_grounded_y
 
         hips_pos_y = max(_MIN_HIPS_Y_CM, min(_MAX_HIPS_Y_CM, hips_pos_y))
@@ -1316,6 +1929,105 @@ class SkeletonKinematics:
             joint_rotations=local_rotations,
             landmarks_3d=raw_pts,
         )
+
+    @staticmethod
+    def _apply_temporal_limb_visibility_gating(
+        frames: list[PoseFrame],
+        landmarks_seq: Sequence[Sequence[Sequence[float]]],
+        visibilities: Sequence[Sequence[float]] | None,
+        *,
+        fps: float,
+        threshold: float,
+    ) -> list[PoseFrame]:
+        """Hold/decay last valid local quaternion for limb bones whose endpoints drop below `threshold`."""
+        if not frames:
+            return frames
+
+        per_frame_vis: list[list[float] | None] = [
+            _extract_frame_visibilities(
+                landmarks_seq[t],
+                visibilities[t] if (visibilities is not None and t < len(visibilities)) else None,
+            )
+            for t in range(len(frames))
+        ]
+        if not any(v is not None for v in per_frame_vis):
+            return frames
+
+        dt = 1.0 / max(1.0, float(fps))
+        leg_hold_sec = 0.35
+        leg_decay_tau = 0.80
+        arm_hold_sec = 0.50
+        arm_decay_tau = 1.50
+        recovery_alpha = 1.0 - math.exp(-dt / 0.10)
+
+        held_local: dict[str, np.ndarray | None] = {bone: None for bone in _LIMB_BONE_ENDPOINTS}
+        occluded_sec: dict[str, float] = {bone: 0.0 for bone in _LIMB_BONE_ENDPOINTS}
+        recover_steps: dict[str, int] = {bone: 0 for bone in _LIMB_BONE_ENDPOINTS}
+
+        gated_frames: list[PoseFrame] = []
+        for t, frame in enumerate(frames):
+            f_vis = per_frame_vis[t]
+            if f_vis is None:
+                gated_frames.append(frame)
+                continue
+
+            local_q: dict[str, np.ndarray] = {
+                bone: _quat_normalize(
+                    np.array(frame.joint_rotations.get(bone, BIND_LOCAL_QUATERNIONS[bone]), dtype=np.float64)
+                )
+                for bone in JOINT_NAMES
+            }
+
+            any_leg_occluded = False
+            for bone, (ep_a, ep_b) in _LIMB_BONE_ENDPOINTS.items():
+                is_visible = f_vis[ep_a] >= threshold and f_vis[ep_b] >= threshold
+                if is_visible:
+                    curr_q = local_q[bone]
+                    if occluded_sec[bone] > 0.0 and held_local[bone] is not None:
+                        recover_steps[bone] = 5
+                    occluded_sec[bone] = 0.0
+                    if recover_steps[bone] > 0 and held_local[bone] is not None:
+                        curr_q = _quat_slerp_shortest(held_local[bone], curr_q, recovery_alpha)
+                        recover_steps[bone] -= 1
+                    local_q[bone] = curr_q
+                    held_local[bone] = curr_q
+                else:
+                    if bone in _LEG_BONES:
+                        any_leg_occluded = True
+                    occluded_sec[bone] += dt
+                    recover_steps[bone] = 0
+                    prev_q = held_local[bone]
+                    neutral_q = _NEUTRAL_FALLBACK_LOCAL_Q[bone]
+                    if prev_q is None:
+                        out_q = neutral_q.copy()
+                    else:
+                        hold_limit = leg_hold_sec if bone in _LEG_BONES else arm_hold_sec
+                        decay_tau = leg_decay_tau if bone in _LEG_BONES else arm_decay_tau
+                        if occluded_sec[bone] <= hold_limit:
+                            out_q = prev_q
+                        else:
+                            decay_alpha = 1.0 - math.exp(-dt / decay_tau)
+                            out_q = _quat_slerp_shortest(prev_q, neutral_q, decay_alpha)
+                    local_q[bone] = out_q
+                    held_local[bone] = out_q
+
+            root_x, root_y, root_z = frame.root_position
+            if any_leg_occluded:
+                q_world = _recompute_world_quats(local_q)
+                dq_l_foot = _quat_mul(q_world["leftFoot"], _quat_conj(_BIND_WORLD_Q["leftFoot"]))
+                dq_r_foot = _quat_mul(q_world["rightFoot"], _quat_conj(_BIND_WORLD_Q["rightFoot"]))
+                fk_grounded_y = -_compute_fk_lowest_sole_rel_hips_y(q_world, dq_l_foot, dq_r_foot)
+                root_y = max(_MIN_HIPS_Y_CM, min(_MAX_HIPS_Y_CM, fk_grounded_y))
+
+            gated_frames.append(
+                PoseFrame(
+                    root_position=(root_x, root_y, root_z),
+                    joint_rotations={bone: _to_quat_tuple(local_q[bone]) for bone in JOINT_NAMES},
+                    landmarks_3d=frame.landmarks_3d,
+                )
+            )
+
+        return gated_frames
 
     @staticmethod
     def _align_sequence_hemispheres(frames: list[PoseFrame]) -> list[PoseFrame]:
@@ -1358,9 +2070,16 @@ class SkeletonKinematics:
     ) -> KinematicsSequence:
         """Convert a `(T, 33, 3)` pose sequence into raw & smoothed `KinematicsSequence`."""
         cfg = smoothing_config or self.smoothing_config
-        raw_pose_frames = self._align_sequence_hemispheres(
-            [self.landmarks_frame_to_pose(frame) for frame in landmarks_seq]
+        limb_vis_thresh = float(cfg.limb_visibility_threshold)
+        raw_unfiltered = [self.landmarks_frame_to_pose(frame) for frame in landmarks_seq]
+        raw_gated = self._apply_temporal_limb_visibility_gating(
+            raw_unfiltered,
+            landmarks_seq,
+            visibilities,
+            fps=fps,
+            threshold=limb_vis_thresh,
         )
+        raw_pose_frames = self._align_sequence_hemispheres(raw_gated)
 
         if len(landmarks_seq) > 1 and cfg.enabled:
             smoothed_landmarks = smooth_landmark_sequence(
@@ -1369,7 +2088,14 @@ class SkeletonKinematics:
                 fps=fps,
                 config=cfg,
             )
-            raw_smooth_frames = [self.landmarks_frame_to_pose(frame) for frame in smoothed_landmarks]
+            raw_smooth_unfiltered = [self.landmarks_frame_to_pose(frame) for frame in smoothed_landmarks]
+            raw_smooth_frames = self._apply_temporal_limb_visibility_gating(
+                raw_smooth_unfiltered,
+                landmarks_seq,
+                visibilities,
+                fps=fps,
+                threshold=limb_vis_thresh,
+            )
 
             dt = 1.0 / max(1.0, float(fps))
             root_fx = _OneEuroScalarFilter(cfg.root_min_cutoff_xy, cfg.root_beta, cfg.one_euro_d_cutoff)
@@ -1680,7 +2406,13 @@ __all__ = [
     "SkeletonKinematics",
     "Vec3Tuple",
     "blend_pose_frames",
+    "build_pose_json_cache",
+    "build_pose_json_cache_from_arrays",
+    "extract_pose_arrays",
     "load_pose_csv",
     "quat_slerp_shortest_tuple",
+    "serialize_pose_frame_json",
     "smooth_landmark_sequence",
+    "smooth_pose_arrays",
+    "smooth_pose_frames",
 ]

@@ -59,7 +59,8 @@ Node {
         baseColor: "#ffcccccc"
         baseColorMap: ____________home_app_mixamo_mini_tmp_skins_e805cd95_6d9b_4c97_b530_b57dae5f978b_fbm_Ch17_1001_Diffuse_png_texture
         roughness: 0.5527864098548889
-        normalMap: ____________home_app_mixamo_mini_tmp_skins_e805cd95_6d9b_4c97_b530_b57dae5f978b_fbm_Ch17_1001_Normal_png_texture
+        // Disabled normalMap for integrated GPU real-time studio playback
+        // normalMap: ____________home_app_mixamo_mini_tmp_skins_e805cd95_6d9b_4c97_b530_b57dae5f978b_fbm_Ch17_1001_Normal_png_texture
     }
     Skin {
         id: skin
@@ -836,6 +837,7 @@ Node {
         Model {
             id: ch17_Eyelashes
             objectName: "Ch17_Eyelashes"
+            visible: false
             source: "meshes/ch17_Eyelashes_mesh.mesh"
             skin: skin95
             materials: [

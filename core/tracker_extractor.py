@@ -77,6 +77,343 @@ SUPPORTED_VIDEO_EXTENSIONS: tuple[str, ...] = (
 DEFAULT_POSE_MODEL_PATH: Path = Path("models/pose_landmarker_heavy.task")
 DEFAULT_EXTRACTED_CSV_DIR: Path = Path("data/extracted_csv")
 
+_LM_LEFT_SHOULDER = 11
+_LM_RIGHT_SHOULDER = 12
+_LM_LEFT_HIP = 23
+_LM_RIGHT_HIP = 24
+
+_TRACKED_BOX_CACHE_LOCK = threading.Lock()
+_TRACKED_BOX_CACHE: dict[Path, tuple[int | None, list[tuple[float, float, float, float] | None]]] = {}
+_TRACKED_BOX_CACHE_MAX_ENTRIES = 8
+
+
+def get_tracked_boxes_for_video(
+    video_path: Path | str,
+) -> tuple[int | None, list[tuple[float, float, float, float] | None]] | None:
+    """Return cached `(selected_track_id, per_frame_norm_xyxy_boxes)` from the latest extraction."""
+    try:
+        key = Path(video_path).resolve()
+    except Exception:
+        return None
+    with _TRACKED_BOX_CACHE_LOCK:
+        entry = _TRACKED_BOX_CACHE.get(key)
+        if entry is None:
+            return None
+        track_id, boxes = entry
+        return track_id, list(boxes)
+
+
+def _store_tracked_boxes_for_video(
+    video_path: Path,
+    selected_track_id: int | None,
+    boxes_norm: list[tuple[float, float, float, float] | None],
+) -> None:
+    try:
+        key = Path(video_path).resolve()
+    except Exception:
+        return
+    with _TRACKED_BOX_CACHE_LOCK:
+        if key in _TRACKED_BOX_CACHE:
+            del _TRACKED_BOX_CACHE[key]
+        _TRACKED_BOX_CACHE[key] = (selected_track_id, list(boxes_norm))
+        while len(_TRACKED_BOX_CACHE) > _TRACKED_BOX_CACHE_MAX_ENTRIES:
+            oldest_key = next(iter(_TRACKED_BOX_CACHE))
+            del _TRACKED_BOX_CACHE[oldest_key]
+
+
+def _lm_xy_vis(lm: Any) -> tuple[float, float, float]:
+    """Extract normalized `(x, y, visibility)` from a MediaPipe landmark or tuple."""
+    if hasattr(lm, "x"):
+        x = float(lm.x)
+        y = float(lm.y)
+        vis_raw = getattr(lm, "visibility", 1.0)
+        vis = float(vis_raw) if vis_raw is not None else 1.0
+        return x, y, vis
+    x = float(lm[0])
+    y = float(lm[1])
+    vis = float(lm[3]) if len(lm) > 3 else 1.0
+    return x, y, vis
+
+
+def _pose_torso_center_px(
+    pose_landmarks: Sequence[Any],
+    crop_box: tuple[int, int, int, int],
+) -> tuple[float, float] | None:
+    """Compute a pose's shoulder/hip torso center in full-frame pixel coordinates."""
+    if len(pose_landmarks) < NUM_POSE_LANDMARKS:
+        return None
+    cx1, cy1, cx2, cy2 = crop_box
+    crop_w = max(1.0, float(cx2 - cx1))
+    crop_h = max(1.0, float(cy2 - cy1))
+
+    ls_x, ls_y, ls_v = _lm_xy_vis(pose_landmarks[_LM_LEFT_SHOULDER])
+    rs_x, rs_y, rs_v = _lm_xy_vis(pose_landmarks[_LM_RIGHT_SHOULDER])
+    lh_x, lh_y, lh_v = _lm_xy_vis(pose_landmarks[_LM_LEFT_HIP])
+    rh_x, rh_y, rh_v = _lm_xy_vis(pose_landmarks[_LM_RIGHT_HIP])
+
+    sh_px = (cx1 + 0.5 * (ls_x + rs_x) * crop_w, cy1 + 0.5 * (ls_y + rs_y) * crop_h)
+    hip_px = (cx1 + 0.5 * (lh_x + rh_x) * crop_w, cy1 + 0.5 * (lh_y + rh_y) * crop_h)
+    sh_vis = 0.5 * (ls_v + rs_v)
+    hip_vis = 0.5 * (lh_v + rh_v)
+
+    if sh_vis >= 0.15 and hip_vis >= 0.15:
+        tx = 0.5 * (sh_px[0] + hip_px[0])
+        ty = 0.5 * (sh_px[1] + hip_px[1])
+    elif sh_vis >= hip_vis:
+        tx, ty = sh_px
+    else:
+        tx, ty = hip_px
+
+    if not (math.isfinite(tx) and math.isfinite(ty)):
+        return None
+    return (tx, ty)
+
+
+def _score_primary_dancer(
+    person: TrackedPerson,
+    frame_width: int,
+    frame_height: int,
+) -> float:
+    """Score a detected person favoring foreground scale (height/area) and screen centrality."""
+    fw = max(1.0, float(frame_width))
+    fh = max(1.0, float(frame_height))
+    x1, y1, x2, y2 = person.bbox_xyxy
+    box_w = max(1.0, float(x2 - x1))
+    box_h = max(1.0, float(y2 - y1))
+
+    height_ratio = min(1.0, box_h / fh)
+    area_ratio = min(1.0, (box_w * box_h) / (fw * fh))
+    scale_score = 0.65 * height_ratio + 0.35 * math.sqrt(area_ratio)
+
+    cx_norm = (0.5 * (x1 + x2)) / fw
+    cy_norm = (0.5 * (y1 + y2)) / fh
+    x_centrality = max(0.0, 1.0 - abs(cx_norm - 0.5) * 2.0)
+    y_centrality = max(0.0, 1.0 - abs(cy_norm - 0.55) * 1.5)
+    centrality_score = 0.75 * x_centrality + 0.25 * y_centrality
+
+    bottom_ratio = max(0.0, min(1.0, float(y2) / fh))
+    conf_score = max(0.0, min(1.0, float(person.confidence)))
+
+    return 0.50 * scale_score + 0.30 * centrality_score + 0.10 * bottom_ratio + 0.10 * conf_score
+
+
+def _mask_background_people_in_crop(
+    crop_bgr: Any,
+    target_person: TrackedPerson,
+    tracked_people: Sequence[TrackedPerson],
+    crop_box: tuple[int, int, int, int],
+    cv2: Any,
+    np: Any,
+) -> Any:
+    """Softly blur & dim background YOLO person boxes outside the target's central 40% torso zone."""
+    if crop_bgr is None or crop_bgr.size == 0 or len(tracked_people) <= 1:
+        return crop_bgr
+
+    cx1, cy1, cx2, cy2 = crop_box
+    crop_h, crop_w = crop_bgr.shape[:2]
+    if crop_w <= 2 or crop_h <= 2:
+        return crop_bgr
+
+    tx1, ty1, tx2, ty2 = target_person.bbox_xyxy
+    target_w = max(1, tx2 - tx1)
+    target_h = max(1, ty2 - ty1)
+
+    # Protect the middle 40% horizontally of the target box so lead dancer's head/torso stay intact.
+    torso_x1 = int(round(tx1 + 0.30 * target_w))
+    torso_x2 = int(round(tx1 + 0.70 * target_w))
+
+    mask_rects: list[tuple[int, int, int, int]] = []
+    for other in tracked_people:
+        if other.track_id == target_person.track_id:
+            continue
+        ox1, oy1, ox2, oy2 = other.bbox_xyxy
+        other_h = max(1, oy2 - oy1)
+
+        # Background heuristic: smaller height and/or higher bottom edge y2, and not closer foreground.
+        is_smaller = other_h < (target_h * 0.92)
+        is_higher_feet = oy2 < (ty2 - 0.03 * target_h)
+        is_not_foreground = (other_h <= target_h * 1.05) and (oy2 <= ty2 + 0.03 * target_h)
+        if not ((is_smaller or is_higher_feet) and is_not_foreground):
+            continue
+
+        ix1 = max(ox1, cx1)
+        iy1 = max(oy1, cy1)
+        ix2 = min(ox2, cx2)
+        iy2 = min(oy2, cy2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+
+        # Subtract the protected central torso strip [torso_x1, torso_x2] horizontally.
+        if ix1 < torso_x1:
+            rx2 = min(ix2, torso_x1)
+            if rx2 > ix1:
+                mask_rects.append((ix1 - cx1, iy1 - cy1, rx2 - cx1, iy2 - cy1))
+        if ix2 > torso_x2:
+            rx1 = max(ix1, torso_x2)
+            if ix2 > rx1:
+                mask_rects.append((rx1 - cx1, iy1 - cy1, ix2 - cx1, iy2 - cy1))
+
+    if not mask_rects:
+        return crop_bgr
+
+    mask = np.zeros((crop_h, crop_w), dtype=np.float32)
+    min_x, min_y = crop_w, crop_h
+    max_x, max_y = 0, 0
+    for lx1, ly1, lx2, ly2 in mask_rects:
+        x1_c = max(0, min(crop_w, lx1))
+        y1_c = max(0, min(crop_h, ly1))
+        x2_c = max(0, min(crop_w, lx2))
+        y2_c = max(0, min(crop_h, ly2))
+        if x2_c > x1_c and y2_c > y1_c:
+            mask[y1_c:y2_c, x1_c:x2_c] = 1.0
+            min_x = min(min_x, x1_c)
+            min_y = min(min_y, y1_c)
+            max_x = max(max_x, x2_c)
+            max_y = max(max_y, y2_c)
+
+    if max_x <= min_x or max_y <= min_y:
+        return crop_bgr
+
+    feather_k = min(15, (min(crop_w, crop_h) // 6) | 1)
+    feather_k = max(3, feather_k if feather_k % 2 == 1 else feather_k + 1)
+    pad = feather_k + 4
+    rx1 = max(0, min_x - pad)
+    ry1 = max(0, min_y - pad)
+    rx2 = min(crop_w, max_x + pad)
+    ry2 = min(crop_h, max_y + pad)
+
+    out_crop = crop_bgr.copy()
+    roi = out_crop[ry1:ry2, rx1:rx2]
+    mask_roi = cv2.GaussianBlur(mask[ry1:ry2, rx1:rx2], (feather_k, feather_k), 0)
+
+    blur_k = max(15, min(31, (min(roi.shape[1], roi.shape[0]) // 3) | 1))
+    if blur_k % 2 == 0:
+        blur_k += 1
+    blurred_dim = cv2.GaussianBlur(roi, (blur_k, blur_k), 0).astype(np.float32) * 0.35
+
+    alpha = mask_roi[..., None]
+    blended = roi.astype(np.float32) * (1.0 - alpha) + blurred_dim * alpha
+    out_crop[ry1:ry2, rx1:rx2] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    return out_crop
+
+
+def _select_best_pose_for_box(
+    pose_list: Sequence[Sequence[Any]] | None,
+    target_box: tuple[int, int, int, int],
+    crop_box: tuple[int, int, int, int],
+    prev_torso_center: tuple[float, float] | None = None,
+) -> int | None:
+    """Deterministically select the candidate MediaPipe pose best matching `target_box`."""
+    if not pose_list:
+        return None
+
+    tx1, ty1, tx2, ty2 = target_box
+    target_w = max(1.0, float(tx2 - tx1))
+    target_h = max(1.0, float(ty2 - ty1))
+    target_cx = 0.5 * (tx1 + tx2)
+
+    cx1, cy1, cx2, cy2 = crop_box
+    crop_w = max(1.0, float(cx2 - cx1))
+    crop_h = max(1.0, float(cy2 - cy1))
+
+    best_idx: int | None = None
+    best_score = -math.inf
+
+    for idx, pose in enumerate(pose_list):
+        if not pose or len(pose) < NUM_POSE_LANDMARKS:
+            continue
+
+        torso_center = _pose_torso_center_px(pose, crop_box)
+        if torso_center is None:
+            continue
+        torso_x, torso_y = torso_center
+
+        ls_x, ls_y, ls_v = _lm_xy_vis(pose[_LM_LEFT_SHOULDER])
+        rs_x, rs_y, rs_v = _lm_xy_vis(pose[_LM_RIGHT_SHOULDER])
+        lh_x, lh_y, lh_v = _lm_xy_vis(pose[_LM_LEFT_HIP])
+        rh_x, rh_y, rh_v = _lm_xy_vis(pose[_LM_RIGHT_HIP])
+
+        ls_px = (cx1 + ls_x * crop_w, cy1 + ls_y * crop_h)
+        rs_px = (cx1 + rs_x * crop_w, cy1 + rs_y * crop_h)
+        sh_mid = (0.5 * (ls_px[0] + rs_px[0]), 0.5 * (ls_px[1] + rs_px[1]))
+        hip_mid = (
+            cx1 + 0.5 * (lh_x + rh_x) * crop_w,
+            cy1 + 0.5 * (lh_y + rh_y) * crop_h,
+        )
+
+        # 1. Scale match (vertical span + shoulder/torso span vs target_box dimensions)
+        vis_ys: list[float] = []
+        all_ys: list[float] = []
+        for lm_idx in range(NUM_POSE_LANDMARKS):
+            _, ly, lv = _lm_xy_vis(pose[lm_idx])
+            py = cy1 + ly * crop_h
+            if math.isfinite(py):
+                all_ys.append(py)
+                if lv >= 0.25:
+                    vis_ys.append(py)
+        ys_use = vis_ys if len(vis_ys) >= 6 else all_ys
+        pose_h = (max(ys_use) - min(ys_use)) if len(ys_use) >= 2 else 0.0
+        v_ratio = pose_h / target_h
+
+        shoulder_span = math.hypot(ls_px[0] - rs_px[0], ls_px[1] - rs_px[1])
+        torso_span = math.hypot(hip_mid[0] - sh_mid[0], hip_mid[1] - sh_mid[1])
+        core_span_ratio = max(
+            torso_span / (0.28 * target_h),
+            shoulder_span / (0.22 * target_h),
+        )
+        scale_match_ratio = 0.60 * v_ratio + 0.40 * min(1.25, core_span_ratio)
+        scale_score = 1.0 - min(1.5, abs(scale_match_ratio - 0.90) / 0.90)
+
+        min_span = min(v_ratio, core_span_ratio)
+        if min_span < 0.45:
+            scale_score -= 2.5 + 2.0 * (0.45 - min_span) / 0.45
+
+        # 2. Horizontal center proximity between candidate torso midpoint and target_box center X
+        dx_norm = abs(torso_x - target_cx) / max(1.0, 0.5 * target_w)
+        if dx_norm <= 1.0:
+            center_score = 1.0 - dx_norm
+        else:
+            center_score = -1.5 * (dx_norm - 1.0)
+
+        if torso_y < ty1:
+            center_score -= (ty1 - torso_y) / target_h
+        elif torso_y > ty2:
+            center_score -= (torso_y - ty2) / target_h
+
+        # 3. Temporal continuity with prev_torso_center (strongly penalize cross-box teleports)
+        if prev_torso_center is not None:
+            px_prev, py_prev = float(prev_torso_center[0]), float(prev_torso_center[1])
+            jump_norm = math.hypot(torso_x - px_prev, torso_y - py_prev) / max(1.0, 0.5 * target_h)
+            if jump_norm <= 0.25:
+                temp_score = 1.0 - 2.0 * jump_norm
+            else:
+                temp_score = 0.5 - 4.0 * (jump_norm - 0.25)
+        else:
+            jump_norm = 0.0
+            temp_score = 0.0
+
+        # Reject blatant solo tiny background fragments off-center or teleported from tracked torso.
+        if (
+            v_ratio < 0.45
+            and core_span_ratio < 0.45
+            and (dx_norm > 0.50 or (prev_torso_center is not None and jump_norm > 0.50))
+        ):
+            continue
+
+        mean_core_vis = 0.25 * (ls_v + rs_v + lh_v + rh_v)
+        total_score = (
+            2.2 * scale_score
+            + 1.5 * center_score
+            + 1.8 * temp_score
+            + 0.3 * mean_core_vis
+        )
+
+        if best_idx is None or total_score > best_score:
+            best_score = total_score
+            best_idx = idx
+
+    return best_idx
+
 
 class TrackingMode(str, Enum):
     """Supported dancer tracking modes during pose extraction."""
@@ -139,6 +476,7 @@ class ExtractionResult:
     selected_track_id: int | None = None
     warnings: list[str] = field(default_factory=list)
     cancelled: bool = False
+    tracked_boxes_norm: list[tuple[float, float, float, float] | None] = field(default_factory=list)
 
 
 class ExtractionCancelledError(RuntimeError):
@@ -310,7 +648,7 @@ class DancerTrackerExtractor:
 
         return self._yolo_model
 
-    def _create_pose_landmarker(self) -> tuple[Any, Any]:
+    def _create_pose_landmarker(self, num_poses: int = 3) -> tuple[Any, Any]:
         try:
             import mediapipe as mp  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -329,13 +667,27 @@ class DancerTrackerExtractor:
         options = vision.PoseLandmarkerOptions(
             base_options=base_options,
             running_mode=vision.RunningMode.VIDEO,
-            num_poses=1,
+            num_poses=max(1, int(num_poses)),
             min_pose_detection_confidence=float(self.config.min_detection_confidence),
             min_pose_presence_confidence=float(self.config.min_pose_presence_confidence),
             min_tracking_confidence=float(self.config.min_tracking_confidence),
         )
         landmarker = vision.PoseLandmarker.create_from_options(options)
         return mp, landmarker
+
+    @staticmethod
+    def _select_best_pose_for_box(
+        pose_list: Sequence[Sequence[Any]] | None,
+        target_box: tuple[int, int, int, int],
+        crop_box: tuple[int, int, int, int],
+        prev_torso_center: tuple[float, float] | None = None,
+    ) -> int | None:
+        return _select_best_pose_for_box(
+            pose_list=pose_list,
+            target_box=target_box,
+            crop_box=crop_box,
+            prev_torso_center=prev_torso_center,
+        )
 
     def _detect_tracked_people(
         self,
@@ -363,6 +715,7 @@ class DancerTrackerExtractor:
         if boxes is None or len(boxes) == 0:
             return []
 
+        frame_height, frame_width = frame_bgr.shape[:2]
         xyxy_list = boxes.xyxy.cpu().tolist()
         conf_list = (
             boxes.conf.cpu().tolist()
@@ -385,7 +738,14 @@ class DancerTrackerExtractor:
                 )
             )
 
-        tracked.sort(key=lambda person: person.confidence, reverse=True)
+        tracked.sort(
+            key=lambda person: (
+                _score_primary_dancer(person, frame_width=frame_width, frame_height=frame_height),
+                person.confidence,
+                -person.track_id,
+            ),
+            reverse=True,
+        )
         return tracked
 
     @staticmethod
@@ -566,12 +926,17 @@ class DancerTrackerExtractor:
         cancelled = False
         last_timestamp_ms = -1
         preview_stride = max(1, int(self.config.preview_stride))
+        prev_torso_center: tuple[float, float] | None = None
+        missing_pose_streak = 0
+        tracked_boxes_norm: list[tuple[float, float, float, float] | None] = []
 
         mp: Any = None
         landmarker: Any = None
 
         try:
-            mp, landmarker = self._create_pose_landmarker()
+            mp, landmarker = self._create_pose_landmarker(
+                num_poses=3 if mode == TrackingMode.MULTI_DANCER else 1
+            )
             self._pose_landmarker = landmarker
             if mode == TrackingMode.MULTI_DANCER:
                 self._get_yolo_model(fresh_tracker=True)
@@ -611,6 +976,7 @@ class DancerTrackerExtractor:
                     last_timestamp_ms = timestamp_ms
 
                     tracked_people: list[TrackedPerson] = []
+                    target_person: TrackedPerson | None = None
                     crop_bbox: tuple[int, int, int, int] | None = None
                     mapped_preview: list[tuple[float, float, float, float]] | None = None
                     detected = False
@@ -625,19 +991,32 @@ class DancerTrackerExtractor:
                             selected_track_id = resolved_id
                             auto_selected_logged = True
                             msg = (
-                                f"Auto-selected highest-confidence track_id={selected_track_id} "
+                                f"Auto-selected primary dancer track_id={selected_track_id} "
                                 f"for '{video_file.name}'."
                             )
                             warnings.append(msg)
                             self._emit_log(log_callback, msg)
 
                         if target_person is not None:
+                            tx1, ty1, tx2, ty2 = target_person.bbox_xyxy
+                            safe_w = max(1, frame_width)
+                            safe_h = max(1, frame_height)
+                            tracked_boxes_norm.append(
+                                (
+                                    max(0.0, min(1.0, tx1 / safe_w)),
+                                    max(0.0, min(1.0, ty1 / safe_h)),
+                                    max(0.0, min(1.0, tx2 / safe_w)),
+                                    max(0.0, min(1.0, ty2 / safe_h)),
+                                )
+                            )
                             crop_bbox = compute_padded_crop_box(
                                 target_person.bbox_xyxy,
                                 frame_width=frame_width,
                                 frame_height=frame_height,
                                 padding_ratio=self.config.crop_padding_ratio,
                             )
+                        else:
+                            tracked_boxes_norm.append(None)
                     else:
                         crop_bbox = (0, 0, frame_width, frame_height)
 
@@ -645,6 +1024,15 @@ class DancerTrackerExtractor:
                         cx1, cy1, cx2, cy2 = crop_bbox
                         crop_bgr = frame_bgr[cy1:cy2, cx1:cx2]
                         if crop_bgr.size > 0:
+                            if mode == TrackingMode.MULTI_DANCER and target_person is not None:
+                                crop_bgr = _mask_background_people_in_crop(
+                                    crop_bgr=crop_bgr,
+                                    target_person=target_person,
+                                    tracked_people=tracked_people,
+                                    crop_box=crop_bbox,
+                                    cv2=cv2,
+                                    np=np,
+                                )
                             crop_rgb = np.ascontiguousarray(
                                 cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
                             )
@@ -654,24 +1042,49 @@ class DancerTrackerExtractor:
                             )
                             mp_result = landmarker.detect_for_video(mp_image, timestamp_ms)
                             pose_list = getattr(mp_result, "pose_landmarks", None)
-                            if pose_list and len(pose_list[0]) >= NUM_POSE_LANDMARKS:
+                            selected_pose_idx: int | None = None
+                            if pose_list:
+                                if mode == TrackingMode.MULTI_DANCER and target_person is not None:
+                                    selected_pose_idx = self._select_best_pose_for_box(
+                                        pose_list=pose_list,
+                                        target_box=target_person.bbox_xyxy,
+                                        crop_box=crop_bbox,
+                                        prev_torso_center=prev_torso_center,
+                                    )
+                                elif len(pose_list[0]) >= NUM_POSE_LANDMARKS:
+                                    selected_pose_idx = 0
+
+                            if (
+                                selected_pose_idx is not None
+                                and len(pose_list[selected_pose_idx]) >= NUM_POSE_LANDMARKS
+                            ):
+                                chosen_pose = pose_list[selected_pose_idx]
                                 world_list = getattr(mp_result, "pose_world_landmarks", None)
-                                world_lms = world_list[0] if world_list else None
+                                world_lms = (
+                                    world_list[selected_pose_idx]
+                                    if world_list and selected_pose_idx < len(world_list)
+                                    else None
+                                )
                                 mapped_preview = self._write_detected_frame_rows(
                                     writer=writer,
                                     frame_idx=frame_idx,
                                     timestamp_ms=timestamp_ms,
                                     dance_label=resolved_label,
-                                    pose_landmarks=pose_list[0],
+                                    pose_landmarks=chosen_pose,
                                     world_landmarks=world_lms,
                                     crop_bbox_xyxy=crop_bbox,
                                     frame_width=frame_width,
                                     frame_height=frame_height,
                                 )
+                                prev_torso_center = _pose_torso_center_px(chosen_pose, crop_bbox)
+                                missing_pose_streak = 0
                                 detected = True
                                 extracted_frames += 1
 
                     if not detected:
+                        missing_pose_streak += 1
+                        if missing_pose_streak > 15:
+                            prev_torso_center = None
                         self._write_missing_frame_rows(
                             writer=writer,
                             frame_idx=frame_idx,
@@ -713,6 +1126,11 @@ class DancerTrackerExtractor:
                     tmp_path.unlink()
             else:
                 os.replace(tmp_path, out_path)
+                _store_tracked_boxes_for_video(
+                    video_file,
+                    selected_track_id if mode == TrackingMode.MULTI_DANCER else None,
+                    tracked_boxes_norm if mode == TrackingMode.MULTI_DANCER else [],
+                )
                 self._emit_log(
                     log_callback,
                     (
@@ -731,6 +1149,7 @@ class DancerTrackerExtractor:
                 selected_track_id=selected_track_id,
                 warnings=warnings,
                 cancelled=cancelled,
+                tracked_boxes_norm=tracked_boxes_norm if mode == TrackingMode.MULTI_DANCER else [],
             )
         except Exception:
             if tmp_path.exists():

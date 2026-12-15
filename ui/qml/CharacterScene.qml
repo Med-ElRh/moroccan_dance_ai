@@ -319,8 +319,7 @@ Item {
         environment: SceneEnvironment {
             clearColor: "#0F1117"
             backgroundMode: SceneEnvironment.Color
-            antialiasingMode: SceneEnvironment.MSAA
-            antialiasingQuality: SceneEnvironment.High
+            antialiasingMode: SceneEnvironment.NoAA
         }
 
         // Key warm studio light
@@ -336,6 +335,7 @@ Item {
             eulerRotation: Qt.vector3d(-20, 125, 0)
             color: "#A794FF"
             brightness: 0.72
+            castsShadow: false
         }
 
         // Subtle Moroccan crimson rim light
@@ -343,6 +343,7 @@ Item {
             eulerRotation: Qt.vector3d(15, 165, 0)
             color: "#C84B61"
             brightness: 0.58
+            castsShadow: false
         }
 
         // Orbit Camera Rig

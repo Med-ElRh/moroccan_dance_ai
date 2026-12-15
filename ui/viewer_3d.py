@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import json
-import math
 from pathlib import Path
 import time
-from typing import Any, Sequence
+from typing import Any
 
 from PySide6.QtCore import Q_ARG, QMetaObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QQuaternion
+from PySide6.QtGui import QColor
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
     QFrame,
@@ -23,20 +21,23 @@ from PySide6.QtWidgets import (
 )
 
 from core.skeleton_kinematics import (
-    BIND_HIPS_POSITION_CM,
-    BIND_LOCAL_QUATERNIONS,
-    JOINT_NAMES,
     KinematicsSequence,
     LoadedPoseCSV,
     PoseFrame,
-    QuatTuple,
     SkeletonKinematics,
     blend_pose_frames,
-    quat_slerp_shortest_tuple,
+    build_pose_json_cache,
+    build_pose_json_cache_from_arrays,
+    extract_pose_arrays,
+    serialize_pose_frame_json,
+    smooth_pose_arrays,
 )
 from ui.theme import Palette, StatusBadge, create_badge, repolish
 
 DEFAULT_SMOOTHING_PERCENT: int = 30
+RENDER_FPS_CAP: int = 30
+_RENDER_INTERVAL_MS: int = 33
+_SMOOTHING_DEBOUNCE_MS: int = 80
 
 CAMERA_PRESETS: tuple[tuple[str, str], ...] = (
     ("front", "Front / Normal"),
@@ -46,55 +47,6 @@ CAMERA_PRESETS: tuple[tuple[str, str], ...] = (
 )
 
 _SUPPORTED_CUSTOM_MESH_SUFFIXES = frozenset({".glb", ".gltf", ".mesh"})
-
-
-def _coerce_quat_tuple(
-    q: QuatTuple | QQuaternion | Any,
-    fallback: QuatTuple = (1.0, 0.0, 0.0, 0.0),
-) -> QuatTuple:
-    """Normalize a `(w, x, y, z)` tuple or `QQuaternion` into a finite unit 4-float tuple."""
-    try:
-        if isinstance(q, QQuaternion):
-            w, x, y, z = float(q.scalar()), float(q.x()), float(q.y()), float(q.z())
-        else:
-            w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
-    except (TypeError, ValueError, IndexError):
-        return fallback
-    if not (math.isfinite(w) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
-        return fallback
-    norm_sq = w * w + x * x + y * y + z * z
-    if norm_sq <= 1e-8:
-        return fallback
-    inv_norm = 1.0 / math.sqrt(norm_sq)
-    return (w * inv_norm, x * inv_norm, y * inv_norm, z * inv_norm)
-
-
-def _coerce_vec3(
-    pos: Sequence[float] | Any,
-    fallback: tuple[float, float, float] = BIND_HIPS_POSITION_CM,
-) -> tuple[float, float, float]:
-    """Validate a 3D position vector as finite floats, falling back safely on bad values."""
-    try:
-        x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
-    except (TypeError, ValueError, IndexError):
-        return fallback
-    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
-        return fallback
-    return (x, y, z)
-
-
-def _lerp_vec3(
-    a: tuple[float, float, float],
-    b: tuple[float, float, float],
-    t: float,
-) -> tuple[float, float, float]:
-    """Linearly interpolate between two 3D vectors."""
-    clamped_t = max(0.0, min(1.0, float(t)))
-    return (
-        a[0] + (b[0] - a[0]) * clamped_t,
-        a[1] + (b[1] - a[1]) * clamped_t,
-        a[2] + (b[2] - a[2]) * clamped_t,
-    )
 
 
 class CharacterViewer3D(QWidget):
@@ -120,9 +72,14 @@ class CharacterViewer3D(QWidget):
         self._sequence: KinematicsSequence | None = None
         self._current_frame_idx: int = 0
         self._playhead_frame: float = 0.0
-        self._last_tick_time: float = 0.0
-        self._display_root: tuple[float, float, float] | None = None
-        self._display_rotations: dict[str, QuatTuple] | None = None
+        self._playback_start_wall: float = 0.0
+        self._playback_start_frame: int = 0
+        self._last_rendered_frame_idx: int = -1
+        self._is_scrubbing: bool = False
+        self._pose_json_cache: list[str] = []
+        self._cached_raw_arrays: Any = None
+        self._cached_smooth_arrays: Any = None
+        self._smoothing_cache_dirty: bool = False
         self._custom_mesh_path: Path | None = None
         self._playing: bool = False
         self._3d_ready: bool = False
@@ -135,8 +92,13 @@ class CharacterViewer3D(QWidget):
 
         self._playback_timer = QTimer(self)
         self._playback_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._playback_timer.setInterval(16)
+        self._playback_timer.setInterval(_RENDER_INTERVAL_MS)
         self._playback_timer.timeout.connect(self._advance_frame)
+
+        self._smoothing_rebuild_timer = QTimer(self)
+        self._smoothing_rebuild_timer.setSingleShot(True)
+        self._smoothing_rebuild_timer.setInterval(_SMOOTHING_DEBOUNCE_MS)
+        self._smoothing_rebuild_timer.timeout.connect(self._on_smoothing_rebuild_timeout)
 
         self._build_ui()
         self._initialize_quick_scene()
@@ -292,7 +254,7 @@ class CharacterViewer3D(QWidget):
                 self._call_qml("setCustomMeshSource", QUrl.fromLocalFile(str(self._custom_mesh_path)).toString())
             if self._sequence and self._sequence.frames:
                 self._call_qml("setIdleEnabled", False)
-                self.apply_pose_frame(self._frame_at(self._current_frame_idx))
+                self._apply_cached_frame(self._current_frame_idx)
             else:
                 self._call_qml("setIdleEnabled", True)
                 self.mode_badge.set_status("Idle Stance", variant="accent")
@@ -393,12 +355,31 @@ class CharacterViewer3D(QWidget):
         return True
 
     def _update_playback_interval(self) -> None:
-        # Render loop runs smoothly at ~60 Hz and interpolates between source sequence frames.
-        self._playback_timer.setInterval(16)
+        # Cap UI/3D render ticks at ~30 FPS (33 ms); wall-clock sync skips excess source frames.
+        self._playback_timer.setInterval(_RENDER_INTERVAL_MS)
+
+    def rebase_playback_clock(self, frame_index: int | None = None) -> None:
+        """Anchor wall-clock playback timing to the current or specified frame."""
+        if frame_index is not None:
+            self._playback_start_frame = max(0, int(frame_index))
+        else:
+            self._playback_start_frame = self._current_frame_idx
+        self._playback_start_wall = time.perf_counter()
+
+    def begin_scrub(self) -> None:
+        """Hold timer stepping while the user actively drags the timeline scrubber."""
+        self._is_scrubbing = True
+        self.rebase_playback_clock()
+
+    def end_scrub(self) -> None:
+        """Release scrubber lock and rebase wall-clock playback to the scrubbed frame."""
+        self._is_scrubbing = False
+        self.rebase_playback_clock()
 
     def set_playback_speed(self, speed: float) -> None:
-        """Set playback speed multiplier (clamped to 0.25x..2.0x) and update active timer."""
+        """Set playback speed multiplier (clamped to 0.25x..2.0x) and rebase wall-clock sync."""
         self._playback_speed = max(0.25, min(2.0, float(speed)))
+        self.rebase_playback_clock()
         self._update_playback_interval()
 
     def smoothing_percent(self) -> int:
@@ -406,7 +387,7 @@ class CharacterViewer3D(QWidget):
         return self._smoothing_percent
 
     def _frame_at(self, frame_idx: int) -> PoseFrame:
-        """Resolve pose frame blended dynamically between raw (0%) and smoothed (100%)."""
+        """Resolve a single pose frame blended between raw (0%) and smoothed (100%)."""
         assert self._sequence is not None and self._sequence.frames
         total = len(self._sequence.frames)
         idx = max(0, min(int(frame_idx), total - 1))
@@ -422,27 +403,70 @@ class CharacterViewer3D(QWidget):
         )
         return blend_pose_frames(raw_list[idx], smooth_list[idx], self._smoothing_factor)
 
+    def _rebuild_pose_json_cache(self) -> None:
+        """Rebuild serialized per-frame JSON pose cache from precomputed rig poses."""
+        if self._sequence is None or not self._sequence.frames:
+            self._pose_json_cache = []
+            self._smoothing_cache_dirty = False
+            return
+
+        if self._cached_raw_arrays is not None:
+            self._pose_json_cache = build_pose_json_cache_from_arrays(
+                self._cached_raw_arrays,
+                self._cached_smooth_arrays,
+                smoothing_factor=self._smoothing_factor,
+                fps=float(self._sequence.fps),
+            )
+        else:
+            total = len(self._sequence.frames)
+            raw_list = (
+                self._sequence.raw_frames
+                if len(self._sequence.raw_frames) == total
+                else self._sequence.frames
+            )
+            smooth_list = (
+                self._sequence.smoothed_frames
+                if len(self._sequence.smoothed_frames) == total
+                else None
+            )
+            self._pose_json_cache = build_pose_json_cache(
+                raw_list,
+                smooth_list,
+                smoothing_factor=self._smoothing_factor,
+                fps=float(self._sequence.fps),
+            )
+        self._smoothing_cache_dirty = False
+
+    def _on_smoothing_rebuild_timeout(self) -> None:
+        self._rebuild_pose_json_cache()
+        if self._sequence and self._sequence.frames and not self._playing:
+            self._apply_cached_frame(self._current_frame_idx)
+
+    def _apply_cached_frame(self, frame_idx: int) -> None:
+        """Apply a frame from the precomputed JSON cache (or single-frame fallback during debounce)."""
+        if (
+            not self._smoothing_cache_dirty
+            and 0 <= frame_idx < len(self._pose_json_cache)
+        ):
+            self._call_qml("applyPoseJson", self._pose_json_cache[frame_idx])
+            return
+        if self._sequence and self._sequence.frames:
+            self.apply_pose_frame(self._frame_at(frame_idx))
+
     def set_smoothing_percent(self, percent: int) -> None:
-        """Dynamically adjust 3D smoothing (`0..100`%) without reloading the sequence."""
+        """Dynamically adjust 3D smoothing (`0..100`%) with debounced JSON cache rebuild."""
         clamped = max(0, min(100, int(round(percent))))
         changed = clamped != self._smoothing_percent
+        if not changed and not self._smoothing_cache_dirty and self._pose_json_cache:
+            return
         self._smoothing_percent = clamped
         self._smoothing_factor = clamped / 100.0
-        self._display_root = None
-        self._display_rotations = None
 
         if self._sequence and self._sequence.frames:
-            frame = self._frame_at(self._current_frame_idx)
-            self._display_root = frame.root_position
-            self._display_rotations = {
-                joint: _coerce_quat_tuple(
-                    frame.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
-                    fallback=BIND_LOCAL_QUATERNIONS[joint],
-                )
-                for joint in JOINT_NAMES
-            }
+            self._smoothing_cache_dirty = True
             if not self._playing:
-                self.apply_pose_frame(frame)
+                self._apply_cached_frame(self._current_frame_idx)
+            self._smoothing_rebuild_timer.start(_SMOOTHING_DEBOUNCE_MS)
 
         if changed:
             self.smoothing_changed.emit(clamped)
@@ -474,18 +498,45 @@ class CharacterViewer3D(QWidget):
         sequence: KinematicsSequence | None,
         auto_play: bool = False,
     ) -> None:
-        """Load a `KinematicsSequence` into the 3D viewport and optionally start playback."""
+        """Load a `KinematicsSequence`, precompute its JSON pose cache, and optionally play."""
         self.pause()
+        self._smoothing_rebuild_timer.stop()
+        self._smoothing_cache_dirty = False
+        self._is_scrubbing = False
         self._sequence = sequence
         self._current_frame_idx = 0
         self._playhead_frame = 0.0
-        self._display_root = None
-        self._display_rotations = None
+        self._playback_start_frame = 0
+        self._playback_start_wall = time.perf_counter()
+        self._last_rendered_frame_idx = -1
+        self._pose_json_cache = []
+        self._cached_raw_arrays = None
+        self._cached_smooth_arrays = None
 
         if sequence is None or not sequence.frames:
             self.set_idle_mode(True)
             self.frame_changed.emit(0, 0)
             return
+
+        total = len(sequence.frames)
+        raw_list = (
+            sequence.raw_frames
+            if len(sequence.raw_frames) == total
+            else sequence.frames
+        )
+        self._cached_raw_arrays = extract_pose_arrays(raw_list)
+        if (
+            len(sequence.smoothed_frames) == total
+            and sequence.smoothed_frames is not raw_list
+        ):
+            self._cached_smooth_arrays = extract_pose_arrays(sequence.smoothed_frames)
+        else:
+            self._cached_smooth_arrays = smooth_pose_arrays(
+                self._cached_raw_arrays[0],
+                self._cached_raw_arrays[1],
+                fps=float(sequence.fps),
+            )
+        self._rebuild_pose_json_cache()
 
         self._update_playback_interval()
         self._call_qml("setIdleEnabled", False)
@@ -522,47 +573,26 @@ class CharacterViewer3D(QWidget):
 
     def apply_pose_frame(self, frame: PoseFrame) -> None:
         """Apply a single `PoseFrame` directly to the driven Mixamo rig joints via JSON."""
-        rx, ry, rz = _coerce_vec3(frame.root_position, BIND_HIPS_POSITION_CM)
-        rotations: dict[str, list[float]] = {}
-        for joint_name in JOINT_NAMES:
-            w, x, y, z = _coerce_quat_tuple(
-                frame.joint_rotations.get(joint_name, BIND_LOCAL_QUATERNIONS[joint_name]),
-                fallback=BIND_LOCAL_QUATERNIONS[joint_name],
-            )
-            rotations[joint_name] = [w, x, y, z]
-        pose_json = json.dumps(
-            {
-                "hipsPosition": [rx, ry, rz],
-                "rotations": rotations,
-            },
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-        self._call_qml("applyPoseJson", pose_json)
+        self._call_qml("applyPoseJson", serialize_pose_frame_json(frame))
 
     def seek_frame(self, frame_index: int) -> None:
-        """Seek to a specific frame index in the active sequence."""
+        """Seek to a specific frame index in the active sequence and rebase wall-clock sync."""
         if self._sequence is None or not self._sequence.frames:
             self.frame_changed.emit(0, 0)
             return
 
         total = len(self._sequence.frames)
-        clamped = max(0, min(frame_index, total - 1))
+        clamped = max(0, min(int(frame_index), total - 1))
         self._current_frame_idx = clamped
         self._playhead_frame = float(clamped)
+        self.rebase_playback_clock(clamped)
 
-        frame = self._frame_at(clamped)
-        self._display_root = frame.root_position
-        self._display_rotations = {
-            joint: _coerce_quat_tuple(
-                frame.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
-                fallback=BIND_LOCAL_QUATERNIONS[joint],
-            )
-            for joint in JOINT_NAMES
-        }
+        if clamped == self._last_rendered_frame_idx and not self._smoothing_cache_dirty:
+            return
 
         self._call_qml("setIdleEnabled", False)
-        self.apply_pose_frame(frame)
+        self._apply_cached_frame(clamped)
+        self._last_rendered_frame_idx = clamped
         self.frame_badge.set_status(
             f"Frame {clamped + 1}/{total}",
             variant="neutral",
@@ -571,12 +601,12 @@ class CharacterViewer3D(QWidget):
         self.frame_changed.emit(clamped, total)
 
     def play(self) -> None:
-        """Start synchronized sequence playback on the 3D rig."""
+        """Start wall-clock synchronized sequence playback on the 3D rig."""
         if self._sequence is None or not self._sequence.frames:
             self.set_idle_mode(True)
             return
         self._playing = True
-        self._last_tick_time = time.perf_counter()
+        self.rebase_playback_clock(self._current_frame_idx)
         self._call_qml("setIdleEnabled", False)
         self._playback_timer.start()
         self.play_btn.setText("Pause 3D")
@@ -584,10 +614,11 @@ class CharacterViewer3D(QWidget):
         self.playback_state_changed.emit(True)
 
     def pause(self) -> None:
-        """Pause sequence playback without clearing the loaded sequence."""
+        """Pause sequence playback and rebase wall-clock sync without clearing the sequence."""
         was_playing = self._playing
         self._playing = False
         self._playback_timer.stop()
+        self.rebase_playback_clock(self._current_frame_idx)
         self.play_btn.setText("Play 3D")
         if self._sequence and self._sequence.frames:
             self.mode_badge.set_status("Paused", variant="neutral")
@@ -604,13 +635,20 @@ class CharacterViewer3D(QWidget):
             self.play()
 
     def reset_pose(self) -> None:
-        """Stop playback, clear sequence frame lock, and restore idle stance."""
+        """Stop playback, clear sequence caches, and restore idle stance."""
         self.pause()
+        self._smoothing_rebuild_timer.stop()
+        self._smoothing_cache_dirty = False
+        self._is_scrubbing = False
         self._sequence = None
         self._current_frame_idx = 0
         self._playhead_frame = 0.0
-        self._display_root = None
-        self._display_rotations = None
+        self._playback_start_frame = 0
+        self._playback_start_wall = 0.0
+        self._last_rendered_frame_idx = -1
+        self._pose_json_cache = []
+        self._cached_raw_arrays = None
+        self._cached_smooth_arrays = None
         self._call_qml("resetPose")
         self.set_idle_mode(True)
         self.set_camera_preset("reset")
@@ -620,89 +658,29 @@ class CharacterViewer3D(QWidget):
         if self._sequence is None or not self._sequence.frames:
             self.pause()
             return
+        if self._is_scrubbing:
+            return
 
         total = len(self._sequence.frames)
-        if total == 1:
+        if total <= 1:
             return
 
         now = time.perf_counter()
-        dt = max(0.001, min(0.1, now - self._last_tick_time if self._last_tick_time > 0.0 else 0.016))
-        self._last_tick_time = now
+        source_fps = max(1.0, float(self._sequence.fps)) * self._playback_speed
+        elapsed = max(0.0, now - self._playback_start_wall)
+        target_frame = (self._playback_start_frame + int(elapsed * source_fps)) % total
 
-        fps = max(1.0, float(self._sequence.fps)) * self._playback_speed
-        prev_idx = self._current_frame_idx
-        self._playhead_frame = (self._playhead_frame + dt * fps) % float(total)
+        if target_frame == self._last_rendered_frame_idx:
+            return
 
-        idx0 = int(math.floor(self._playhead_frame)) % total
-        idx1 = (idx0 + 1) % total
-        frac = self._playhead_frame - math.floor(self._playhead_frame)
+        self._current_frame_idx = target_frame
+        self._playhead_frame = float(target_frame)
+        self._last_rendered_frame_idx = target_frame
 
-        f0 = self._frame_at(idx0)
-        s = self._smoothing_factor
-
-        if s <= 1e-6:
-            # 0% smoothing: apply exact per-frame raw kinematics directly without damping/lerp
-            out_root = f0.root_position
-            out_rots: dict[str, QuatTuple] = {
-                joint: _coerce_quat_tuple(
-                    f0.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
-                    fallback=BIND_LOCAL_QUATERNIONS[joint],
-                )
-                for joint in JOINT_NAMES
-            }
-            self._display_root = None
-            self._display_rotations = None
-        else:
-            f1 = self._frame_at(idx1)
-            sub_t = frac * min(1.0, s * 2.0)
-            target_root = _lerp_vec3(f0.root_position, f1.root_position, sub_t)
-            target_rots: dict[str, QuatTuple] = {
-                joint: quat_slerp_shortest_tuple(
-                    _coerce_quat_tuple(
-                        f0.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
-                        fallback=BIND_LOCAL_QUATERNIONS[joint],
-                    ),
-                    _coerce_quat_tuple(
-                        f1.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
-                        fallback=BIND_LOCAL_QUATERNIONS[joint],
-                    ),
-                    sub_t,
-                )
-                for joint in JOINT_NAMES
-            }
-
-            wrapped_around = idx0 < prev_idx
-            if s <= 0.5 or wrapped_around or self._display_root is None or self._display_rotations is None:
-                # 1%-50%: zero multi-frame exponential lag so low/moderate values stay crisp
-                out_root = target_root
-                out_rots = target_rots
-            else:
-                # 51%-100%: gentle continuity damping scaling smoothly from 72 -> 26 Hz
-                t_high = (s - 0.5) / 0.5
-                rate = 72.0 - 46.0 * t_high
-                damp = 1.0 - math.exp(-dt * rate)
-                out_root = _lerp_vec3(self._display_root, target_root, damp)
-                out_rots = {
-                    joint: quat_slerp_shortest_tuple(self._display_rotations[joint], target_rots[joint], damp)
-                    for joint in JOINT_NAMES
-                }
-
-            self._display_root = out_root
-            self._display_rotations = out_rots
-
-        self.apply_pose_frame(
-            PoseFrame(
-                root_position=out_root,
-                joint_rotations=out_rots,
-                landmarks_3d=f0.landmarks_3d,
-            )
+        self._apply_cached_frame(target_frame)
+        self.frame_badge.set_status(
+            f"Frame {target_frame + 1}/{total}",
+            variant="neutral",
+            show_dot=False,
         )
-
-        if idx0 != prev_idx:
-            self._current_frame_idx = idx0
-            self.frame_badge.set_status(
-                f"Frame {idx0 + 1}/{total}",
-                variant="neutral",
-                show_dot=False,
-            )
-            self.frame_changed.emit(idx0, total)
+        self.frame_changed.emit(target_frame, total)
