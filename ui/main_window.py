@@ -8,8 +8,8 @@ import math
 from pathlib import Path
 from typing import Any, NamedTuple, Sequence
 
-from PySide6.QtCore import QPointF, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QImage, QPainter, QPen, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -40,6 +40,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     LineEdit,
+    MessageBox,
     NavigationItemPosition,
     PlainTextEdit,
     PrimaryPushButton,
@@ -94,6 +95,7 @@ from ui.theme import (
     create_section_header,
     paint_khatam_star,
     repolish,
+    style_fluent_title_bar,
 )
 from ui.viewer_3d import CAMERA_PRESETS, CharacterViewer3D, DEFAULT_SMOOTHING_PERCENT
 from ui.workers import (
@@ -1335,6 +1337,8 @@ class MainWindow(FluentWindow):
         self._csv_load_worker: CSVPoseLoadWorker | None = None
         self._bvh_worker: BVHExportWorker | None = None
         self._blender_worker: BlenderExportWorker | None = None
+        self._confirmed_exit: bool = False
+        self._exit_dialog_open: bool = False
 
         self.setMicaEffectEnabled(False)
         self.setCustomBackgroundColor(QColor(Palette.BG_APP), QColor(Palette.BG_APP))
@@ -1343,6 +1347,14 @@ class MainWindow(FluentWindow):
         self.resize(1440, 920)
         self.setMinimumSize(1120, 740)
         self.navigationInterface.setExpandWidth(220)
+        self.navigationInterface.setReturnButtonVisible(False)
+        nav_panel = getattr(self.navigationInterface, "panel", None)
+        return_btn = getattr(nav_panel, "returnButton", None)
+        if nav_panel is not None and return_btn is not None:
+            nav_panel.topLayout.removeWidget(return_btn)
+            return_btn.hide()
+        style_fluent_title_bar(self.titleBar)
+        self._sync_titlebar_insets()
 
         self._pages: list[QWidget] = []
         self._model_camera_buttons: dict[str, TogglePushButton] = {}
@@ -3342,21 +3354,104 @@ class MainWindow(FluentWindow):
         self.log(f"Workspace root: {self.workspace_root}", "INFO")
         self.log(f"Compute runtime: {device_text} | Model: {model_text} | Quick3D ready: {is_3d}", "INFO")
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        """Cancel active QThread workers and release OpenCV handles before closing."""
-        workers = (
-            self._detection_worker,
-            self._studio_detection_worker,
-            self._extraction_worker,
-            self._training_worker,
-            self._studio_worker,
-            self._csv_load_worker,
-            self._bvh_worker,
-            self._blender_worker,
+    def _sync_titlebar_insets(self) -> None:
+        """Keep titleBar and top-right window controls inset and unclipped in normal and maximized states."""
+        if not hasattr(self, "titleBar") or self.titleBar is None:
+            return
+        cr = self.contentsRect()
+        nav_offset = 46
+        left = cr.left() + nav_offset
+        width = max(0, cr.width() - nav_offset)
+        self.titleBar.move(left, cr.top())
+        self.titleBar.resize(width, self.titleBar.height())
+
+        is_max = self.isMaximized() or self.isFullScreen()
+        top_margin = 10 if is_max else 8
+        bottom_margin = 6
+        right_margin = 24 if is_max else 20
+
+        btn_layout = getattr(self.titleBar, "buttonLayout", None)
+        if btn_layout is not None:
+            btn_layout.setSpacing(4)
+            btn_layout.setContentsMargins(0, top_margin, right_margin, bottom_margin)
+            btn_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_titlebar_insets()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_titlebar_insets()
+
+    def _background_workers(self) -> tuple[tuple[str, Any], ...]:
+        """Return labeled references for all managed background QThread workers."""
+        return (
+            ("Video Pose Extraction & Dance Analysis", self._studio_worker),
+            ("Dataset Pose Extraction", self._extraction_worker),
+            ("Dancer Detection", self._detection_worker),
+            ("Studio Dancer Detection", self._studio_detection_worker),
+            ("LSTM Model Training", self._training_worker),
+            ("CSV Pose Loading", self._csv_load_worker),
+            ("BVH Motion Export", self._bvh_worker),
+            ("Blender / Unity FBX Export", self._blender_worker),
         )
-        for worker in workers:
+
+    def _get_active_tasks(self) -> list[str]:
+        """Return human-readable names of any currently running background worker threads."""
+        return [
+            label
+            for label, worker in self._background_workers()
+            if worker is not None and worker.isRunning()
+        ]
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Confirm exit (task-aware), cleanly stop running QThread workers, and release OpenCV handles."""
+        if self._exit_dialog_open:
+            event.ignore()
+            return
+
+        if not self._confirmed_exit:
+            active_tasks = self._get_active_tasks()
+            if active_tasks:
+                title = "Task in Progress — Confirm Exit"
+                body = (
+                    f"Currently running: {', '.join(active_tasks)}.\n\n"
+                    "If you exit now, the task will be unfinished and its progress will not be saved. "
+                    "Are you sure you want to exit?"
+                )
+                dialog = MessageBox(title, body, self)
+                dialog.yesButton.setText("Exit Anyway")
+                dialog.cancelButton.setText("Keep Running")
+            else:
+                dialog = MessageBox(
+                    "Exit Moroccan Dance AI?",
+                    "Are you sure you want to close the application?",
+                    self,
+                )
+                dialog.yesButton.setText("Exit")
+                dialog.cancelButton.setText("Cancel")
+
+            self._exit_dialog_open = True
+            try:
+                confirmed = bool(dialog.exec())
+            finally:
+                self._exit_dialog_open = False
+
+            if not confirmed:
+                event.ignore()
+                return
+            self._confirmed_exit = True
+
+        for _label, worker in self._background_workers():
             if worker is not None and worker.isRunning():
-                worker.cancel()
+                if hasattr(worker, "cancel"):
+                    worker.cancel()
+                worker.requestInterruption()
+                worker.quit()
                 worker.wait(2000)
+
         self.studio_workspace.video_canvas.release_capture()
+        event.accept()
         super().closeEvent(event)

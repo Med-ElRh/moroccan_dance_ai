@@ -1,16 +1,16 @@
 # Project Status
-- **Branch:** `main` | **Last Commit:** `323165f Migrate UI to PySide6-Fluent-Widgets and Moroccan Dark Studio theme`
+- **Branch:** `main` | **Last Commit:** `c441afa Edited the 3D Viewport`
 - **Working Tree:** `clean`
 
 ## Completed This Session
-- Added direct CSV-to-3D loading (`load_pose_csv`, `CSVPoseLoadWorker`, Studio/Dataset actions) in `core/skeleton_kinematics.py`, `ui/viewer_3d.py`, `ui/workers.py`, `ui/main_window.py`.
-- Added live 0–100% 3D motion smoothing slider blending raw and smoothed kinematics (`blend_pose_frames`) in `core/skeleton_kinematics.py`, `ui/viewer_3d.py`, `ui/main_window.py`.
-- Initialized Git (`main`, `.gitignore`, remote `origin`), migrated `ui/theme.py` & `ui/main_window.py` to Moroccan Dark Studio (`FluentWindow` + `qfluentwidgets`), and committed to `main`.
-- Fixed dark-theme label contrast (`QPalette`, `BodyLabel`/`CaptionLabel`) and `LogDrawer` chevron `TransparentToolButton` in `ui/theme.py` & `ui/main_window.py`.
+- Refactored Studio tab into an asymmetric 2-column mocap layout (slim single-row action bar, main horizontal `QSplitter` 42/58, left vertical `QSplitter` 58/42, full-height 3D hero right pane) in `ui/main_window.py`.
+- Wrapped bottom-left Tracking, Detected Dance & Export controls in a frameless `QScrollArea` (`setMinimumHeight(110)`) and lowered `VideoPoseCanvas` minimum height to fix vertical splitter snap-back in `ui/main_window.py`.
+- Added fluid `CharacterViewer3D`/`QQuickWidget` sizing (`setMinimumSize(320, 260)`), compact header camera presets + one-click `Expand` toggle (`left_splitter` hide/show), and single-row footer controls in `ui/viewer_3d.py` and `ui/main_window.py`.
+- Styled Moroccan Dark Studio `QSplitter::handle` (`#2E2924` / `#C85D3B` hover) and transparent `QScrollArea`/dark telemetry scrollbars, plus exposed `CardWidget.header_layout` in `ui/theme.py`.
 
 ## Known Issues / Blockers
 - None.
 
 ## Next Task
 - Run end-to-end tests: pose extraction (`core/tracker_extractor.py`), LSTM training (`core/preprocessor.py`, `core/lstm_model.py`), and BVH/Blender export (`core/bvh_exporter.py`, `core/blender_retarget.py`).
-- Visually inspect all tabs in `python main.py` after any further UI/3D refinements.
+- Visually verify the new 2-column Studio splitters, scrollable telemetry card, and 3D expand toggle in `python main.py` (`ui/main_window.py`, `ui/theme.py`).

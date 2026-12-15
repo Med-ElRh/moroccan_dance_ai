@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import types
+from typing import Any
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -646,3 +648,139 @@ def create_section_header(
         layout.addWidget(subtitle_label)
 
     return container
+
+
+def _paint_title_bar_button(btn: Any, kind: str, event: Any) -> None:
+    """Paint a compact rounded-pill window control button in Moroccan Dark Studio colors."""
+    _ = event
+    painter = QPainter(btn)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    color, bg_color = btn._getColors()
+
+    if bg_color.alpha() > 0:
+        painter.setBrush(bg_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(QRectF(btn.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
+
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    pen = QPen(color, 1.2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    cx = btn.width() * 0.5
+    cy = btn.height() * 0.5
+
+    if kind == "min":
+        painter.drawLine(QPointF(cx - 5.0, cy), QPointF(cx + 5.0, cy))
+    elif kind == "max":
+        if getattr(btn, "_isMax", False):
+            # Stacked restore squares
+            front = QRectF(cx - 4.5, cy - 2.5, 7.5, 7.5)
+            painter.drawRect(front)
+            back = QPainterPath(QPointF(cx - 2.5, cy - 2.5))
+            back.lineTo(QPointF(cx - 2.5, cy - 4.5))
+            back.lineTo(QPointF(cx + 5.0, cy - 4.5))
+            back.lineTo(QPointF(cx + 5.0, cy + 3.0))
+            back.lineTo(QPointF(cx + 3.0, cy + 3.0))
+            painter.drawPath(back)
+        else:
+            painter.drawRect(QRectF(cx - 4.5, cy - 4.5, 9.0, 9.0))
+    else:
+        painter.drawLine(QPointF(cx - 4.5, cy - 4.5), QPointF(cx + 4.5, cy + 4.5))
+        painter.drawLine(QPointF(cx + 4.5, cy - 4.5), QPointF(cx - 4.5, cy + 4.5))
+
+
+def style_fluent_title_bar(title_bar: QWidget) -> None:
+    """Theme and inset native FluentTitleBar window controls without replacing TitleBarButton instances."""
+    p = Palette
+    title_bar.setFixedHeight(48)
+    title_bar.setStyleSheet(
+        f"""
+        FluentTitleBar {{
+            background-color: transparent;
+        }}
+        FluentTitleBar > QLabel#titleLabel {{
+            background: transparent;
+            color: {p.TEXT_PRIMARY};
+            font-size: 13px;
+            font-weight: 600;
+            padding: 0 4px;
+        }}
+        MinimizeButton, MaximizeButton {{
+            qproperty-normalColor: {p.TEXT_MUTED};
+            qproperty-hoverColor: {p.TEXT_PRIMARY};
+            qproperty-pressedColor: {p.TEXT_PRIMARY};
+            qproperty-normalBackgroundColor: transparent;
+            qproperty-hoverBackgroundColor: {p.BG_HOVER};
+            qproperty-pressedBackgroundColor: {p.BORDER};
+            margin: 0px;
+            padding: 0px;
+            border: none;
+            border-radius: 6px;
+        }}
+        CloseButton {{
+            qproperty-normalColor: {p.TEXT_MUTED};
+            qproperty-hoverColor: {p.TEXT_PRIMARY};
+            qproperty-pressedColor: {p.TEXT_PRIMARY};
+            qproperty-normalBackgroundColor: transparent;
+            qproperty-hoverBackgroundColor: {p.ACCENT};
+            qproperty-pressedBackgroundColor: #A4472A;
+            margin: 0px;
+            padding: 0px;
+            border: none;
+            border-radius: 6px;
+        }}
+        """
+    )
+
+    normal_icon = QColor(p.TEXT_MUTED)
+    active_icon = QColor(p.TEXT_PRIMARY)
+    transparent_bg = QColor(0, 0, 0, 0)
+
+    button_specs: tuple[tuple[str, str, QColor, QColor], ...] = (
+        ("minBtn", "min", QColor(p.BG_HOVER), QColor(p.BORDER)),
+        ("maxBtn", "max", QColor(p.BG_HOVER), QColor(p.BORDER)),
+        ("closeBtn", "close", QColor(p.ACCENT), QColor("#A4472A")),
+    )
+    for attr_name, kind, hover_bg, pressed_bg in button_specs:
+        btn = getattr(title_bar, attr_name, None)
+        if btn is None:
+            continue
+        btn.setFixedSize(34, 28)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setNormalColor(normal_icon)
+        btn.setHoverColor(active_icon)
+        btn.setPressedColor(active_icon)
+        btn.setNormalBackgroundColor(transparent_bg)
+        btn.setHoverBackgroundColor(hover_bg)
+        btn.setPressedBackgroundColor(pressed_bg)
+        btn.paintEvent = types.MethodType(
+            lambda self_btn, event, button_kind=kind: _paint_title_bar_button(self_btn, button_kind, event),
+            btn,
+        )
+
+    h_layout = getattr(title_bar, "hBoxLayout", None)
+    if h_layout is not None:
+        h_layout.setContentsMargins(0, 0, 0, 0)
+
+    v_layout = getattr(title_bar, "vBoxLayout", None)
+    if v_layout is not None:
+        v_layout.setContentsMargins(0, 0, 0, 0)
+
+    btn_layout = getattr(title_bar, "buttonLayout", None)
+    if btn_layout is not None:
+        btn_layout.setSpacing(4)
+        btn_layout.setContentsMargins(0, 8, 20, 6)
+        btn_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+
+    def _custom_is_drag_region(tb: Any, pos: Any) -> bool:
+        right_edges = [
+            btn.x()
+            for btn in (getattr(tb, "minBtn", None), getattr(tb, "maxBtn", None), getattr(tb, "closeBtn", None))
+            if btn is not None and btn.isVisible()
+        ]
+        right_bound = min(right_edges) if right_edges else tb.width()
+        return 0 < pos.x() < right_bound
+
+    title_bar._isDragRegion = types.MethodType(_custom_is_drag_region, title_bar)
