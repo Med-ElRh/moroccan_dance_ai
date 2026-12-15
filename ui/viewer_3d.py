@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Sequence
 
-from PySide6.QtCore import QMetaObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import Q_ARG, QMetaObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QQuaternion
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
@@ -22,12 +23,16 @@ from PySide6.QtWidgets import (
 )
 
 from core.skeleton_kinematics import (
+    BIND_HIPS_POSITION_CM,
+    BIND_LOCAL_QUATERNIONS,
     JOINT_NAMES,
     KinematicsSequence,
     LoadedPoseCSV,
     PoseFrame,
+    QuatTuple,
     SkeletonKinematics,
     blend_pose_frames,
+    quat_slerp_shortest_tuple,
 )
 from ui.theme import Palette, StatusBadge, create_badge, repolish
 
@@ -43,15 +48,39 @@ CAMERA_PRESETS: tuple[tuple[str, str], ...] = (
 _SUPPORTED_CUSTOM_MESH_SUFFIXES = frozenset({".glb", ".gltf", ".mesh"})
 
 
-def _slerp_shortest(q0: QQuaternion, q1: QQuaternion, t: float) -> QQuaternion:
-    """Shortest-arc spherical linear interpolation between two quaternions."""
-    clamped_t = max(0.0, min(1.0, float(t)))
-    a = q0.normalized() if q0.lengthSquared() > 1e-8 else QQuaternion()
-    b = q1.normalized() if q1.lengthSquared() > 1e-8 else QQuaternion()
-    if QQuaternion.dotProduct(a, b) < 0.0:
-        b = QQuaternion(-b.scalar(), -b.x(), -b.y(), -b.z())
-    out = QQuaternion.slerp(a, b, clamped_t)
-    return out.normalized() if out.lengthSquared() > 1e-8 else QQuaternion()
+def _coerce_quat_tuple(
+    q: QuatTuple | QQuaternion | Any,
+    fallback: QuatTuple = (1.0, 0.0, 0.0, 0.0),
+) -> QuatTuple:
+    """Normalize a `(w, x, y, z)` tuple or `QQuaternion` into a finite unit 4-float tuple."""
+    try:
+        if isinstance(q, QQuaternion):
+            w, x, y, z = float(q.scalar()), float(q.x()), float(q.y()), float(q.z())
+        else:
+            w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    except (TypeError, ValueError, IndexError):
+        return fallback
+    if not (math.isfinite(w) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return fallback
+    norm_sq = w * w + x * x + y * y + z * z
+    if norm_sq <= 1e-8:
+        return fallback
+    inv_norm = 1.0 / math.sqrt(norm_sq)
+    return (w * inv_norm, x * inv_norm, y * inv_norm, z * inv_norm)
+
+
+def _coerce_vec3(
+    pos: Sequence[float] | Any,
+    fallback: tuple[float, float, float] = BIND_HIPS_POSITION_CM,
+) -> tuple[float, float, float]:
+    """Validate a 3D position vector as finite floats, falling back safely on bad values."""
+    try:
+        x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
+    except (TypeError, ValueError, IndexError):
+        return fallback
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return fallback
+    return (x, y, z)
 
 
 def _lerp_vec3(
@@ -93,7 +122,7 @@ class CharacterViewer3D(QWidget):
         self._playhead_frame: float = 0.0
         self._last_tick_time: float = 0.0
         self._display_root: tuple[float, float, float] | None = None
-        self._display_rotations: dict[str, QQuaternion] | None = None
+        self._display_rotations: dict[str, QuatTuple] | None = None
         self._custom_mesh_path: Path | None = None
         self._playing: bool = False
         self._3d_ready: bool = False
@@ -102,6 +131,7 @@ class CharacterViewer3D(QWidget):
         self._smoothing_percent: int = DEFAULT_SMOOTHING_PERCENT
         self._smoothing_factor: float = DEFAULT_SMOOTHING_PERCENT / 100.0
         self._preset_buttons: dict[str, QPushButton] = {}
+        self._qml_error_logged: set[str] = set()
 
         self._playback_timer = QTimer(self)
         self._playback_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -246,6 +276,8 @@ class CharacterViewer3D(QWidget):
 
         try:
             self.quick_widget.setSource(QUrl.fromLocalFile(str(self.qml_path)))
+            if not self._3d_ready and self.quick_widget.status() == QQuickWidget.Status.Ready:
+                self._on_quick_status_changed(QQuickWidget.Status.Ready)
         except Exception as exc:
             self._switch_to_fallback(str(exc))
 
@@ -289,9 +321,17 @@ class CharacterViewer3D(QWidget):
             if callable(method):
                 method(*args)
                 return True
-            QMetaObject.invokeMethod(root_obj, method_name)
-            return True
-        except Exception:
+            if args:
+                q_args = [Q_ARG("QVariant", arg) for arg in args]
+                return bool(QMetaObject.invokeMethod(root_obj, method_name, *q_args))
+            return bool(QMetaObject.invokeMethod(root_obj, method_name))
+        except Exception as exc:
+            if method_name not in self._qml_error_logged:
+                self._qml_error_logged.add(method_name)
+                self.status_message.emit(
+                    f"3D QML bridge error in '{method_name}': {exc}",
+                    "WARNING",
+                )
             return False
 
     def is_3d_ready(self) -> bool:
@@ -395,7 +435,10 @@ class CharacterViewer3D(QWidget):
             frame = self._frame_at(self._current_frame_idx)
             self._display_root = frame.root_position
             self._display_rotations = {
-                joint: QQuaternion(frame.joint_rotations.get(joint, QQuaternion()))
+                joint: _coerce_quat_tuple(
+                    frame.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
+                    fallback=BIND_LOCAL_QUATERNIONS[joint],
+                )
                 for joint in JOINT_NAMES
             }
             if not self._playing:
@@ -478,18 +521,24 @@ class CharacterViewer3D(QWidget):
         return loaded, sequence
 
     def apply_pose_frame(self, frame: PoseFrame) -> None:
-        """Apply a single `PoseFrame` directly to the 13 named rig joints in QML."""
-        rx, ry, rz = frame.root_position
-        rot_payload: dict[str, list[float]] = {}
+        """Apply a single `PoseFrame` directly to the driven Mixamo rig joints via JSON."""
+        rx, ry, rz = _coerce_vec3(frame.root_position, BIND_HIPS_POSITION_CM)
+        rotations: dict[str, list[float]] = {}
         for joint_name in JOINT_NAMES:
-            quat: QQuaternion = frame.joint_rotations.get(joint_name, QQuaternion())
-            rot_payload[joint_name] = [
-                float(quat.scalar()),
-                float(quat.x()),
-                float(quat.y()),
-                float(quat.z()),
-            ]
-        self._call_qml("applyPose", float(rx), float(ry), float(rz), rot_payload)
+            w, x, y, z = _coerce_quat_tuple(
+                frame.joint_rotations.get(joint_name, BIND_LOCAL_QUATERNIONS[joint_name]),
+                fallback=BIND_LOCAL_QUATERNIONS[joint_name],
+            )
+            rotations[joint_name] = [w, x, y, z]
+        pose_json = json.dumps(
+            {
+                "hipsPosition": [rx, ry, rz],
+                "rotations": rotations,
+            },
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        self._call_qml("applyPoseJson", pose_json)
 
     def seek_frame(self, frame_index: int) -> None:
         """Seek to a specific frame index in the active sequence."""
@@ -505,7 +554,10 @@ class CharacterViewer3D(QWidget):
         frame = self._frame_at(clamped)
         self._display_root = frame.root_position
         self._display_rotations = {
-            joint: QQuaternion(frame.joint_rotations.get(joint, QQuaternion()))
+            joint: _coerce_quat_tuple(
+                frame.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
+                fallback=BIND_LOCAL_QUATERNIONS[joint],
+            )
             for joint in JOINT_NAMES
         }
 
@@ -591,8 +643,11 @@ class CharacterViewer3D(QWidget):
         if s <= 1e-6:
             # 0% smoothing: apply exact per-frame raw kinematics directly without damping/lerp
             out_root = f0.root_position
-            out_rots = {
-                joint: QQuaternion(f0.joint_rotations.get(joint, QQuaternion()))
+            out_rots: dict[str, QuatTuple] = {
+                joint: _coerce_quat_tuple(
+                    f0.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
+                    fallback=BIND_LOCAL_QUATERNIONS[joint],
+                )
                 for joint in JOINT_NAMES
             }
             self._display_root = None
@@ -601,10 +656,16 @@ class CharacterViewer3D(QWidget):
             f1 = self._frame_at(idx1)
             sub_t = frac * min(1.0, s * 2.0)
             target_root = _lerp_vec3(f0.root_position, f1.root_position, sub_t)
-            target_rots: dict[str, QQuaternion] = {
-                joint: _slerp_shortest(
-                    f0.joint_rotations.get(joint, QQuaternion()),
-                    f1.joint_rotations.get(joint, QQuaternion()),
+            target_rots: dict[str, QuatTuple] = {
+                joint: quat_slerp_shortest_tuple(
+                    _coerce_quat_tuple(
+                        f0.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
+                        fallback=BIND_LOCAL_QUATERNIONS[joint],
+                    ),
+                    _coerce_quat_tuple(
+                        f1.joint_rotations.get(joint, BIND_LOCAL_QUATERNIONS[joint]),
+                        fallback=BIND_LOCAL_QUATERNIONS[joint],
+                    ),
                     sub_t,
                 )
                 for joint in JOINT_NAMES
@@ -622,7 +683,7 @@ class CharacterViewer3D(QWidget):
                 damp = 1.0 - math.exp(-dt * rate)
                 out_root = _lerp_vec3(self._display_root, target_root, damp)
                 out_rots = {
-                    joint: _slerp_shortest(self._display_rotations[joint], target_rots[joint], damp)
+                    joint: quat_slerp_shortest_tuple(self._display_rotations[joint], target_rots[joint], damp)
                     for joint in JOINT_NAMES
                 }
 
