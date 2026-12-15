@@ -84,6 +84,7 @@ from core.tracker_extractor import (
     ExtractionResult,
     TrackedPerson,
     TrackingMode,
+    get_tracked_boxes_for_video,
 )
 from ui.theme import (
     Palette,
@@ -403,12 +404,17 @@ class VideoPoseCanvas(QFrame):
         self._live_pixmap: QPixmap | None = None
         self._video_path: Path | None = None
         self._video_cap: Any = None
+        self._cv2: Any = None
         self._last_read_idx: int = -1
         self._cached_frame_idx: int = -1
+        self._cached_frame_bgr: Any = None
         self._cached_video_pixmap: QPixmap | None = None
+        self._cached_pixmap_target_size: tuple[int, int, float] = (0, 0, 1.0)
 
         self._landmarks_2d: list[list[tuple[float, float, float, float]] | None] = []
         self._landmarks_3d: Sequence[Sequence[Sequence[float]]] = []
+        self._active_track_id: int | None = None
+        self._tracked_boxes_norm: list[tuple[float, float, float, float] | None] = []
         self._current_idx: int = 0
         self._status_overlay: str = "Import a video, load an extracted CSV, or preview a demo dance"
 
@@ -416,11 +422,84 @@ class VideoPoseCanvas(QFrame):
         self._status_overlay = text
         self.update()
 
+    def _display_dpr(self) -> float:
+        try:
+            dpr = float(self.devicePixelRatioF())
+        except Exception:
+            dpr = 1.0
+        return dpr if math.isfinite(dpr) and dpr > 0.0 else 1.0
+
+    def _target_display_size(self) -> tuple[int, int, float]:
+        inner = self.rect().adjusted(4, 4, -4, -4)
+        dpr = self._display_dpr()
+        phys_w = max(1, int(round(max(1, inner.width()) * dpr)))
+        phys_h = max(1, int(round(max(1, inner.height()) * dpr)))
+        return (phys_w, phys_h, round(dpr, 3))
+
+    def _get_cv2(self) -> Any:
+        if self._cv2 is None:
+            try:
+                import cv2  # type: ignore[import-not-found]
+            except ImportError:
+                return None
+            self._cv2 = cv2
+        return self._cv2
+
+    def _bgr_to_scaled_pixmap(
+        self,
+        frame_bgr: Any,
+        target_spec: tuple[int, int, float],
+    ) -> QPixmap | None:
+        """Downscale a BGR numpy frame to HiDPI physical pixels with `cv2.INTER_AREA`."""
+        cv2 = self._get_cv2()
+        if cv2 is None or frame_bgr is None:
+            return None
+        src_h, src_w = frame_bgr.shape[:2]
+        if src_h <= 0 or src_w <= 0:
+            return None
+
+        phys_max_w, phys_max_h, dpr = target_spec
+        max_w = max(1, int(phys_max_w))
+        max_h = max(1, int(phys_max_h))
+        safe_dpr = dpr if math.isfinite(dpr) and dpr > 0.0 else 1.0
+
+        # Preserve aspect ratio and never upscale past native source resolution.
+        scale = min(max_w / float(src_w), max_h / float(src_h))
+        if scale < 1.0:
+            dst_w = max(1, int(round(src_w * scale)))
+            dst_h = max(1, int(round(src_h * scale)))
+            resized_bgr = cv2.resize(frame_bgr, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+        else:
+            resized_bgr = frame_bgr
+
+        if resized_bgr.ndim == 2:
+            rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_GRAY2RGB)
+        elif resized_bgr.shape[2] == 4:
+            rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGRA2RGB)
+        else:
+            rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
+
+        h, w = rgb.shape[:2]
+        qimage = QImage(rgb.data, w, h, int(rgb.strides[0]), QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(qimage)
+        pixmap.setDevicePixelRatio(safe_dpr)
+        return pixmap
+
     def set_live_qimage(self, qimage: QImage) -> None:
         """Display a live annotated frame emitted by a background extraction worker."""
         if qimage.isNull():
             return
-        self._live_pixmap = QPixmap.fromImage(qimage)
+        phys_max_w, phys_max_h, dpr = self._target_display_size()
+        if qimage.width() > phys_max_w or qimage.height() > phys_max_h:
+            qimage = qimage.scaled(
+                phys_max_w,
+                phys_max_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+        pixmap = QPixmap.fromImage(qimage)
+        pixmap.setDevicePixelRatio(dpr)
+        self._live_pixmap = pixmap
         self.update()
 
     def clear(self) -> None:
@@ -428,9 +507,13 @@ class VideoPoseCanvas(QFrame):
         self._live_pixmap = None
         self._video_path = None
         self._cached_frame_idx = -1
+        self._cached_frame_bgr = None
         self._cached_video_pixmap = None
+        self._cached_pixmap_target_size = (0, 0, 1.0)
         self._landmarks_2d = []
         self._landmarks_3d = []
+        self._active_track_id = None
+        self._tracked_boxes_norm = []
         self._current_idx = 0
         self._status_overlay = "Import a video, load an extracted CSV, or preview a demo dance"
         self.update()
@@ -463,10 +546,18 @@ class VideoPoseCanvas(QFrame):
         self.release_capture()
         self._live_pixmap = None
         self._cached_frame_idx = -1
+        self._cached_frame_bgr = None
         self._cached_video_pixmap = None
+        self._cached_pixmap_target_size = (0, 0, 1.0)
         self._video_path = Path(video_path) if video_path is not None else None
         self._landmarks_2d = [list(item) if item is not None else None for item in (landmarks_2d or [])]
         self._landmarks_3d = landmarks_3d
+        self._active_track_id = None
+        self._tracked_boxes_norm = []
+        if self._video_path is not None:
+            cached_boxes = get_tracked_boxes_for_video(self._video_path)
+            if cached_boxes is not None:
+                self._active_track_id, self._tracked_boxes_norm = cached_boxes
         self._current_idx = 0
         self._status_overlay = source_label
         if self._video_path is not None:
@@ -475,20 +566,56 @@ class VideoPoseCanvas(QFrame):
 
     def set_frame_index(self, frame_idx: int) -> None:
         """Update displayed frame and 2D pose overlay synchronously with 3D scrubbing."""
+        target_idx = max(0, int(frame_idx))
+        if (
+            self._live_pixmap is None
+            and target_idx == self._current_idx
+            and (self._video_path is None or self._cached_frame_idx == target_idx)
+        ):
+            return
         self._live_pixmap = None
-        self._current_idx = max(0, int(frame_idx))
+        self._current_idx = target_idx
+        if not self.isVisible():
+            return
         if self._video_path is not None:
             self._load_video_frame_pixmap(self._current_idx)
         self.update()
 
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if self._video_path is not None and self._cached_frame_idx != self._current_idx:
+            self._load_video_frame_pixmap(self._current_idx)
+            self.update()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self._cached_frame_bgr is not None and self._live_pixmap is None:
+            target_size = self._target_display_size()
+            if target_size != self._cached_pixmap_target_size:
+                pixmap = self._bgr_to_scaled_pixmap(self._cached_frame_bgr, target_size)
+                if pixmap is not None:
+                    self._cached_video_pixmap = pixmap
+                    self._cached_pixmap_target_size = target_size
+
     def _load_video_frame_pixmap(self, frame_idx: int) -> None:
         if self._video_path is None or not self._video_path.is_file():
             return
-        if self._cached_frame_idx == frame_idx and self._cached_video_pixmap is not None:
+        target_size = self._target_display_size()
+        if (
+            self._cached_frame_idx == frame_idx
+            and self._cached_video_pixmap is not None
+            and self._cached_pixmap_target_size == target_size
+        ):
             return
-        try:
-            import cv2  # type: ignore[import-not-found]
-        except ImportError:
+        if self._cached_frame_idx == frame_idx and self._cached_frame_bgr is not None:
+            pixmap = self._bgr_to_scaled_pixmap(self._cached_frame_bgr, target_size)
+            if pixmap is not None:
+                self._cached_video_pixmap = pixmap
+                self._cached_pixmap_target_size = target_size
+            return
+
+        cv2 = self._get_cv2()
+        if cv2 is None:
             return
 
         if self._video_cap is None:
@@ -499,24 +626,40 @@ class VideoPoseCanvas(QFrame):
             self._video_cap = cap
             self._last_read_idx = -1
 
-        if frame_idx != self._last_read_idx + 1:
+        delta = frame_idx - self._last_read_idx
+        if delta == 1:
+            # Next sequential frame is already ready at the capture cursor.
+            pass
+        elif 2 <= delta <= 4:
+            # Small forward skip (1-3 skipped frames): cap.grab() avoids costly keyframe seeks.
+            grab_ok = True
+            for _ in range(delta - 1):
+                if not self._video_cap.grab():
+                    grab_ok = False
+                    break
+            if not grab_ok:
+                self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        else:
             self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+
         ok, frame_bgr = self._video_cap.read()
         if not ok or frame_bgr is None:
+            self._last_read_idx = -2
             return
         self._last_read_idx = frame_idx
+        self._cached_frame_bgr = frame_bgr
 
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        qimage = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        pixmap = self._bgr_to_scaled_pixmap(frame_bgr, target_size)
+        if pixmap is None:
+            return
         self._cached_frame_idx = frame_idx
-        self._cached_video_pixmap = QPixmap.fromImage(qimage)
+        self._cached_video_pixmap = pixmap
+        self._cached_pixmap_target_size = target_size
 
     def paintEvent(self, event: Any) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         inner = self.rect().adjusted(4, 4, -4, -4)
         if inner.width() <= 0 or inner.height() <= 0:
@@ -525,20 +668,26 @@ class VideoPoseCanvas(QFrame):
 
         pixmap = self._live_pixmap if self._live_pixmap is not None else self._cached_video_pixmap
         if pixmap is not None and not pixmap.isNull():
-            scaled = pixmap.scaled(
-                inner.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            x = inner.x() + (inner.width() - scaled.width()) // 2
-            y = inner.y() + (inner.height() - scaled.height()) // 2
-            target_rect = QRect(x, y, scaled.width(), scaled.height())
-            painter.drawPixmap(target_rect, scaled)
+            fitted = pixmap.size().scaled(inner.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            x = inner.x() + (inner.width() - fitted.width()) // 2
+            y = inner.y() + (inner.height() - fitted.height()) // 2
+            target_rect = QRect(x, y, fitted.width(), fitted.height())
+            painter.drawPixmap(target_rect, pixmap)
 
-            if self._live_pixmap is None and 0 <= self._current_idx < len(self._landmarks_2d):
-                lm_frame = self._landmarks_2d[self._current_idx]
-                if lm_frame and len(lm_frame) >= NUM_POSE_LANDMARKS:
-                    self._draw_norm_skeleton(painter, target_rect, lm_frame)
+            if self._live_pixmap is None:
+                if 0 <= self._current_idx < len(self._tracked_boxes_norm):
+                    active_box = self._tracked_boxes_norm[self._current_idx]
+                    if active_box is not None:
+                        self._draw_active_track_box(
+                            painter,
+                            target_rect,
+                            active_box,
+                            self._active_track_id,
+                        )
+                if 0 <= self._current_idx < len(self._landmarks_2d):
+                    lm_frame = self._landmarks_2d[self._current_idx]
+                    if lm_frame and len(lm_frame) >= NUM_POSE_LANDMARKS:
+                        self._draw_norm_skeleton(painter, target_rect, lm_frame)
             return
 
         # No video frame pixmap -> draw 3D world projection if a CSV/demo sequence is active
@@ -567,6 +716,51 @@ class VideoPoseCanvas(QFrame):
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
             self._status_overlay,
         )
+
+    @staticmethod
+    def _draw_active_track_box(
+        painter: QPainter,
+        target_rect: QRect,
+        bbox_norm: tuple[float, float, float, float],
+        track_id: int | None,
+    ) -> None:
+        """Draw a subtle 1px terracotta active-dancer box with compact `ID #X` tag."""
+        w = float(target_rect.width())
+        h = float(target_rect.height())
+        ox = float(target_rect.x())
+        oy = float(target_rect.y())
+
+        bx1 = max(target_rect.left(), min(target_rect.right(), int(round(ox + float(bbox_norm[0]) * w))))
+        by1 = max(target_rect.top(), min(target_rect.bottom(), int(round(oy + float(bbox_norm[1]) * h))))
+        bx2 = max(target_rect.left(), min(target_rect.right(), int(round(ox + float(bbox_norm[2]) * w))))
+        by2 = max(target_rect.top(), min(target_rect.bottom(), int(round(oy + float(bbox_norm[3]) * h))))
+        if bx2 <= bx1 + 2 or by2 <= by1 + 2:
+            return
+
+        painter.save()
+        terracotta = QColor("#C85D3B")
+        pen = QPen(terracotta, 1.0)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRect(bx1, by1, bx2 - bx1, by2 - by1))
+
+        label = f"ID #{track_id}" if track_id is not None else "Active"
+        font = painter.font()
+        font.setPixelSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        badge_w = fm.horizontalAdvance(label) + 8
+        badge_h = fm.height() + 2
+
+        badge_x = max(target_rect.left(), min(bx1, target_rect.right() - badge_w))
+        badge_y = by1 - badge_h if (by1 - badge_h) >= target_rect.top() else (by1 + 1)
+        badge_rect = QRect(badge_x, badge_y, badge_w, badge_h)
+        painter.fillRect(badge_rect, QColor(200, 93, 59, 210))
+        painter.setPen(QColor("#F3EFEA"))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, label)
+        painter.restore()
 
     @staticmethod
     def _draw_norm_skeleton(
@@ -1058,6 +1252,8 @@ class StudioView(QWidget):
 
         # Wire synchronized 2D <-> 3D playback & live smoothing controls
         self.play_btn.clicked.connect(self.viewer_3d.toggle_playback)
+        self.timeline_slider.sliderPressed.connect(self.viewer_3d.begin_scrub)
+        self.timeline_slider.sliderReleased.connect(self.viewer_3d.end_scrub)
         self.timeline_slider.valueChanged.connect(self.viewer_3d.seek_frame)
         self.smoothing_slider.valueChanged.connect(self.viewer_3d.set_smoothing_percent)
         self.viewer_3d.smoothing_changed.connect(self._on_viewer_smoothing_changed)
@@ -2530,8 +2726,12 @@ class MainWindow(FluentWindow):
 
     def _on_studio_load_demo(self, style: str) -> None:
         kin = SkeletonKinematics()
-        landmarks = kin.generate_sample_dance_landmarks(style, num_frames=120, fps=30.0)
         seq = kin.generate_sample_sequence(style, num_frames=120, fps=30.0)
+        landmarks = [
+            list(frame.landmarks_3d)
+            for frame in (seq.raw_frames or seq.frames)
+            if frame.landmarks_3d is not None
+        ]
 
         self._studio_video_path = None
         self._current_landmarks_3d = sanitize_finite_landmarks(landmarks)
@@ -2921,13 +3121,27 @@ class MainWindow(FluentWindow):
     def _set_dataset_preview_qimage(self, qimage: QImage) -> None:
         if qimage.isNull():
             return
+        try:
+            dpr = float(self.ds_preview_label.devicePixelRatioF())
+        except Exception:
+            dpr = 1.0
+        if not math.isfinite(dpr) or dpr <= 0.0:
+            dpr = 1.0
+        target = self.ds_preview_label.size()
+        phys_w = max(1, int(round(target.width() * dpr)))
+        phys_h = max(1, int(round(target.height() * dpr)))
+        if target.width() > 0 and target.height() > 0 and (
+            qimage.width() > phys_w or qimage.height() > phys_h
+        ):
+            qimage = qimage.scaled(
+                phys_w,
+                phys_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
         pixmap = QPixmap.fromImage(qimage)
-        scaled = pixmap.scaled(
-            self.ds_preview_label.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.ds_preview_label.setPixmap(scaled)
+        pixmap.setDevicePixelRatio(dpr)
+        self.ds_preview_label.setPixmap(pixmap)
 
     # ------------------------------------------------------------------
     # LSTM Training Handlers
