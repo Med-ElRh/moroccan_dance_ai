@@ -597,6 +597,7 @@ class StudioAnalysisWorker(BaseWorkerThread):
         # Enforce preview_stride=1 internally so 2D skeleton overlays stay aligned per frame
         cfg = ExtractionConfig(
             pose_model_path=self.extraction_config.pose_model_path,
+            pose_backend=self.extraction_config.pose_backend,
             yolo_model_name=self.extraction_config.yolo_model_name,
             target_track_id=self.extraction_config.target_track_id,
             crop_padding_ratio=self.extraction_config.crop_padding_ratio,
@@ -654,7 +655,16 @@ class StudioAnalysisWorker(BaseWorkerThread):
                 track_summary = f"Multi-Dancer (Auto Track ID, {pad_pct}% padded crop)"
             else:
                 track_summary = "Single Dancer"
-            self.log_message.emit(f"Tracking mode: {track_summary}", "INFO")
+            backend_val = (
+                cfg.pose_backend.value
+                if hasattr(cfg.pose_backend, "value")
+                else str(cfg.pose_backend)
+            ).strip().lower()
+            backend_label = "RTMW3D (WholeBody)" if backend_val == "rtmw3d" else "MediaPipe"
+            self.log_message.emit(
+                f"Pose engine: {backend_label} | Tracking mode: {track_summary}",
+                "INFO",
+            )
             self.status_changed.emit(f"Detecting dancer & 3D pose in {self.video_path.name}...")
             csv_path = self.output_csv_dir / f"_studio_{self.video_path.stem}.csv"
 

@@ -71,6 +71,7 @@ from core.blender_retarget import (
     launch_blender_retarget,
 )
 from core.bvh_exporter import BVHExportConfig
+from core.exmr_importer import ExMRClip, load_exmr_npz
 from core.lstm_model import EvaluationReport
 from core.preprocessor import PreprocessConfig
 from core.skeleton_kinematics import (
@@ -82,10 +83,14 @@ from core.skeleton_kinematics import (
 from core.tracker_extractor import (
     ExtractionConfig,
     ExtractionResult,
+    PoseBackend,
     TrackedPerson,
     TrackingMode,
+    default_pose_backend,
     get_tracked_boxes_for_video,
+    is_rtmlib_available,
 )
+from ui.studio_workspace import draw_smplx_2d_overlay, find_paired_exmr_video
 from ui.theme import (
     Palette,
     StatusBadge,
@@ -175,11 +180,28 @@ def detect_model_status(models_dir: Path, preferred_ckpt: Path | None = None) ->
     return ("No LSTM Model", "warning")
 
 
-def detect_pose_task_status(pose_task_path: Path) -> tuple[str, str]:
-    """Check whether MediaPipe's pose_landmarker_heavy.task asset is present."""
+def detect_pose_task_status(
+    pose_task_path: Path,
+    pose_backend: PoseBackend | str | None = None,
+) -> tuple[str, str]:
+    """Return active pose backend readiness badge text and variant."""
+    if isinstance(pose_backend, PoseBackend):
+        backend_key = pose_backend.value
+    elif pose_backend is not None and str(pose_backend).strip():
+        backend_key = str(pose_backend).strip().lower()
+    else:
+        backend_key = default_pose_backend().value
+
+    if backend_key == PoseBackend.RTMW3D.value:
+        if is_rtmlib_available():
+            return ("RTMW3D Ready", "success")
+        if pose_task_path.is_file():
+            return ("MediaPipe Ready (Fallback)", "warning")
+        return ("Pose Engine Missing", "warning")
+
     if pose_task_path.is_file():
-        return ("Pose Task Ready", "success")
-    return ("Pose Task Missing", "neutral")
+        return ("MediaPipe Ready", "success")
+    return ("MediaPipe Task Missing", "warning")
 
 
 def count_videos_in_folder(folder: Path) -> int:
@@ -262,7 +284,7 @@ class PipelineStepper(QFrame):
 
         self.device_badge: StatusBadge = create_badge("CPU Mode", variant="neutral", parent=self)
         self.model_badge: StatusBadge = create_badge("No LSTM Model", variant="warning", parent=self)
-        self.pose_badge: StatusBadge = create_badge("Pose Task Missing", variant="neutral", parent=self)
+        self.pose_badge: StatusBadge = create_badge("RTMW3D Ready" if is_rtmlib_available() else "MediaPipe Ready", variant="neutral", parent=self)
         self.stage_hint: StatusBadge = create_badge("Stage 1 of 4", variant="brass", parent=self)
 
         layout.addWidget(self.device_badge)
@@ -406,6 +428,8 @@ class VideoPoseCanvas(QFrame):
         self._video_cap: Any = None
         self._cv2: Any = None
         self._last_read_idx: int = -1
+        self._video_frame_count: int = 0
+        self._video_frame_size: tuple[int, int] = (0, 0)
         self._cached_frame_idx: int = -1
         self._cached_frame_bgr: Any = None
         self._cached_video_pixmap: QPixmap | None = None
@@ -413,10 +437,18 @@ class VideoPoseCanvas(QFrame):
 
         self._landmarks_2d: list[list[tuple[float, float, float, float]] | None] = []
         self._landmarks_3d: Sequence[Sequence[Sequence[float]]] = []
+        self._exmr_joints_2d: Any = None
+        self._exmr_bbx_xyxy: Any = None
+        self._overlay_enabled: bool = True
         self._active_track_id: int | None = None
         self._tracked_boxes_norm: list[tuple[float, float, float, float] | None] = []
         self._current_idx: int = 0
-        self._status_overlay: str = "Import a video, load an extracted CSV, or preview a demo dance"
+        self._status_overlay: str = "Import a video, load an extracted CSV, import ExMR (.npz), or preview a demo dance"
+
+    def set_overlay_enabled(self, enabled: bool) -> None:
+        """Toggle 2D skeleton and bounding box overlay visibility."""
+        self._overlay_enabled = bool(enabled)
+        self.update()
 
     def set_status_overlay(self, text: str) -> None:
         self._status_overlay = text
@@ -506,16 +538,20 @@ class VideoPoseCanvas(QFrame):
         self.release_capture()
         self._live_pixmap = None
         self._video_path = None
+        self._video_frame_count = 0
+        self._video_frame_size = (0, 0)
         self._cached_frame_idx = -1
         self._cached_frame_bgr = None
         self._cached_video_pixmap = None
         self._cached_pixmap_target_size = (0, 0, 1.0)
         self._landmarks_2d = []
         self._landmarks_3d = []
+        self._exmr_joints_2d = None
+        self._exmr_bbx_xyxy = None
         self._active_track_id = None
         self._tracked_boxes_norm = []
         self._current_idx = 0
-        self._status_overlay = "Import a video, load an extracted CSV, or preview a demo dance"
+        self._status_overlay = "Import a video, load an extracted CSV, import ExMR (.npz), or preview a demo dance"
         self.update()
 
     def release_capture(self) -> None:
@@ -545,6 +581,8 @@ class VideoPoseCanvas(QFrame):
         """Attach video + aligned 2D/3D pose landmarks for interactive scrubbing."""
         self.release_capture()
         self._live_pixmap = None
+        self._video_frame_count = 0
+        self._video_frame_size = (0, 0)
         self._cached_frame_idx = -1
         self._cached_frame_bgr = None
         self._cached_video_pixmap = None
@@ -552,6 +590,8 @@ class VideoPoseCanvas(QFrame):
         self._video_path = Path(video_path) if video_path is not None else None
         self._landmarks_2d = [list(item) if item is not None else None for item in (landmarks_2d or [])]
         self._landmarks_3d = landmarks_3d
+        self._exmr_joints_2d = None
+        self._exmr_bbx_xyxy = None
         self._active_track_id = None
         self._tracked_boxes_norm = []
         if self._video_path is not None:
@@ -564,13 +604,47 @@ class VideoPoseCanvas(QFrame):
             self._load_video_frame_pixmap(0)
         self.update()
 
+    def set_exmr_data(
+        self,
+        video_path: Path | None,
+        joints_2d: Any,
+        bbx_xyxy: Any = None,
+        source_label: str = "",
+    ) -> None:
+        """Attach an ExMR clip's 2D joints/bbox and optional paired video for 1:1 synced scrubbing."""
+        self.release_capture()
+        self._live_pixmap = None
+        self._video_frame_count = 0
+        self._video_frame_size = (0, 0)
+        self._cached_frame_idx = -1
+        self._cached_frame_bgr = None
+        self._cached_video_pixmap = None
+        self._cached_pixmap_target_size = (0, 0, 1.0)
+        self._video_path = Path(video_path) if video_path is not None else None
+        self._landmarks_2d = []
+        self._landmarks_3d = []
+        self._active_track_id = None
+        self._tracked_boxes_norm = []
+        self._exmr_joints_2d = joints_2d
+        self._exmr_bbx_xyxy = bbx_xyxy
+        self._current_idx = 0
+        self._status_overlay = source_label
+        if self._video_path is not None:
+            self._load_video_frame_pixmap(0)
+        self.update()
+
     def set_frame_index(self, frame_idx: int) -> None:
         """Update displayed frame and 2D pose overlay synchronously with 3D scrubbing."""
         target_idx = max(0, int(frame_idx))
+        video_target = (
+            min(target_idx, self._video_frame_count - 1)
+            if self._video_frame_count > 0
+            else target_idx
+        )
         if (
             self._live_pixmap is None
             and target_idx == self._current_idx
-            and (self._video_path is None or self._cached_frame_idx == target_idx)
+            and (self._video_path is None or self._cached_frame_idx == video_target)
         ):
             return
         self._live_pixmap = None
@@ -600,20 +674,6 @@ class VideoPoseCanvas(QFrame):
     def _load_video_frame_pixmap(self, frame_idx: int) -> None:
         if self._video_path is None or not self._video_path.is_file():
             return
-        target_size = self._target_display_size()
-        if (
-            self._cached_frame_idx == frame_idx
-            and self._cached_video_pixmap is not None
-            and self._cached_pixmap_target_size == target_size
-        ):
-            return
-        if self._cached_frame_idx == frame_idx and self._cached_frame_bgr is not None:
-            pixmap = self._bgr_to_scaled_pixmap(self._cached_frame_bgr, target_size)
-            if pixmap is not None:
-                self._cached_video_pixmap = pixmap
-                self._cached_pixmap_target_size = target_size
-            return
-
         cv2 = self._get_cv2()
         if cv2 is None:
             return
@@ -625,8 +685,27 @@ class VideoPoseCanvas(QFrame):
                 return
             self._video_cap = cap
             self._last_read_idx = -1
+            self._video_frame_count = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
 
-        delta = frame_idx - self._last_read_idx
+        read_idx = max(0, int(frame_idx))
+        if self._video_frame_count > 0:
+            read_idx = min(read_idx, self._video_frame_count - 1)
+
+        target_size = self._target_display_size()
+        if (
+            self._cached_frame_idx == read_idx
+            and self._cached_video_pixmap is not None
+            and self._cached_pixmap_target_size == target_size
+        ):
+            return
+        if self._cached_frame_idx == read_idx and self._cached_frame_bgr is not None:
+            pixmap = self._bgr_to_scaled_pixmap(self._cached_frame_bgr, target_size)
+            if pixmap is not None:
+                self._cached_video_pixmap = pixmap
+                self._cached_pixmap_target_size = target_size
+            return
+
+        delta = read_idx - self._last_read_idx
         if delta == 1:
             # Next sequential frame is already ready at the capture cursor.
             pass
@@ -638,21 +717,22 @@ class VideoPoseCanvas(QFrame):
                     grab_ok = False
                     break
             if not grab_ok:
-                self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, read_idx)
         else:
-            self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, read_idx)
 
         ok, frame_bgr = self._video_cap.read()
         if not ok or frame_bgr is None:
             self._last_read_idx = -2
             return
-        self._last_read_idx = frame_idx
+        self._last_read_idx = read_idx
         self._cached_frame_bgr = frame_bgr
+        self._video_frame_size = (int(frame_bgr.shape[1]), int(frame_bgr.shape[0]))
 
         pixmap = self._bgr_to_scaled_pixmap(frame_bgr, target_size)
         if pixmap is None:
             return
-        self._cached_frame_idx = frame_idx
+        self._cached_frame_idx = read_idx
         self._cached_video_pixmap = pixmap
         self._cached_pixmap_target_size = target_size
 
@@ -674,20 +754,59 @@ class VideoPoseCanvas(QFrame):
             target_rect = QRect(x, y, fitted.width(), fitted.height())
             painter.drawPixmap(target_rect, pixmap)
 
-            if self._live_pixmap is None:
-                if 0 <= self._current_idx < len(self._tracked_boxes_norm):
-                    active_box = self._tracked_boxes_norm[self._current_idx]
-                    if active_box is not None:
-                        self._draw_active_track_box(
+            if self._live_pixmap is None and self._overlay_enabled:
+                if self._exmr_joints_2d is not None:
+                    if 0 <= self._current_idx < len(self._exmr_joints_2d):
+                        bbx_frame = (
+                            self._exmr_bbx_xyxy[self._current_idx]
+                            if (
+                                self._exmr_bbx_xyxy is not None
+                                and self._current_idx < len(self._exmr_bbx_xyxy)
+                            )
+                            else None
+                        )
+                        draw_smplx_2d_overlay(
                             painter,
                             target_rect,
-                            active_box,
-                            self._active_track_id,
+                            self._exmr_joints_2d[self._current_idx],
+                            self._video_frame_size,
+                            bbx_frame,
+                            show_bbox=True,
                         )
-                if 0 <= self._current_idx < len(self._landmarks_2d):
-                    lm_frame = self._landmarks_2d[self._current_idx]
-                    if lm_frame and len(lm_frame) >= NUM_POSE_LANDMARKS:
-                        self._draw_norm_skeleton(painter, target_rect, lm_frame)
+                else:
+                    if 0 <= self._current_idx < len(self._tracked_boxes_norm):
+                        active_box = self._tracked_boxes_norm[self._current_idx]
+                        if active_box is not None:
+                            self._draw_active_track_box(
+                                painter,
+                                target_rect,
+                                active_box,
+                                self._active_track_id,
+                            )
+                    if 0 <= self._current_idx < len(self._landmarks_2d):
+                        lm_frame = self._landmarks_2d[self._current_idx]
+                        if lm_frame and len(lm_frame) >= NUM_POSE_LANDMARKS:
+                            self._draw_norm_skeleton(painter, target_rect, lm_frame)
+            return
+
+        # ExMR 3D-only mode (no paired video): draw auto-fitted 2D SMPL-X preview when overlay is active
+        if self._exmr_joints_2d is not None and 0 <= self._current_idx < len(self._exmr_joints_2d):
+            if self._overlay_enabled:
+                draw_smplx_2d_overlay(
+                    painter,
+                    inner.adjusted(16, 28, -16, -16),
+                    self._exmr_joints_2d[self._current_idx],
+                    None,
+                    None,
+                    show_bbox=False,
+                )
+            if self._status_overlay:
+                painter.setPen(QColor(Palette.TEXT_MUTED))
+                painter.drawText(
+                    inner.adjusted(12, 8, -12, -8),
+                    Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
+                    self._status_overlay,
+                )
             return
 
         # No video frame pixmap -> draw 3D world projection if a CSV/demo sequence is active
@@ -829,7 +948,9 @@ class StudioView(QWidget):
     log_message = Signal(str, str)
     import_video_clicked = Signal()
     load_csv_clicked = Signal()
+    import_exmr_clicked = Signal()
     detect_dancers_clicked = Signal()
+    pose_backend_changed = Signal(str)
     run_analysis_clicked = Signal()
     cancel_analysis_clicked = Signal()
     load_demo_clicked = Signal(str)
@@ -879,6 +1000,19 @@ class StudioView(QWidget):
         self.load_csv_btn.setToolTip("Load an extracted pose CSV from data/extracted_csv/ directly into the 3D viewport")
         self.load_csv_btn.clicked.connect(self.load_csv_clicked.emit)
         source_row.addWidget(self.load_csv_btn)
+
+        self.import_exmr_btn = PushButton(FluentIcon.FOLDER, "Import ExMR (.npz)", toolbar_card)
+        self.import_exmr_btn.setToolTip(
+            "Import an offline ExMR SMPL-X results.npz file directly into synced 2D/3D playback"
+        )
+        self.import_exmr_btn.setStyleSheet(
+            f"PushButton {{ background-color: {Palette.BG_SURFACE}; color: {Palette.TEXT_PRIMARY}; "
+            f"border: 1px solid {Palette.ACCENT}; border-radius: 6px; padding: 5px 12px; }}"
+            f"PushButton:hover {{ background-color: {Palette.CRIMSON_SOFT}; border-color: {Palette.ACCENT_HOVER}; }}"
+            f"PushButton:pressed {{ background-color: {Palette.ACCENT_PRESSED}; border-color: {Palette.ACCENT_PRESSED}; }}"
+        )
+        self.import_exmr_btn.clicked.connect(self.import_exmr_clicked.emit)
+        source_row.addWidget(self.import_exmr_btn)
 
         self.video_badge = create_badge("No Video Loaded", variant="neutral", parent=toolbar_card)
         self.video_badge.setMaximumWidth(240)
@@ -944,6 +1078,13 @@ class StudioView(QWidget):
         )
         self.left_card.setMinimumHeight(180)
         self.video_canvas = VideoPoseCanvas(self.left_card)
+        self.overlay_toggle_btn = TogglePushButton("Overlay", self.left_card)
+        self.overlay_toggle_btn.setChecked(True)
+        self.overlay_toggle_btn.setFixedHeight(26)
+        self.overlay_toggle_btn.setToolTip("Toggle 2D skeleton and bounding box overlay")
+        self.overlay_toggle_btn.toggled.connect(self.video_canvas.set_overlay_enabled)
+        if self.left_card.header_layout is not None:
+            self.left_card.header_layout.addWidget(self.overlay_toggle_btn)
         self.left_card.body_layout.addWidget(self.video_canvas, 1)
 
         playback_row = QHBoxLayout()
@@ -1046,6 +1187,27 @@ class StudioView(QWidget):
         self.track_id_spin.setEnabled(False)
         track_id_row.addWidget(self.track_id_spin, 1)
         track_grid.addLayout(track_id_row, 1, 1)
+
+        backend_row = QHBoxLayout()
+        backend_row.setContentsMargins(0, 0, 0, 0)
+        backend_row.setSpacing(6)
+        backend_row.addWidget(_muted_label("Pose Engine", scroll_content))
+        self.pose_backend_combo = ComboBox(scroll_content)
+        self.pose_backend_combo.setMinimumWidth(140)
+        self.pose_backend_combo.addItem("RTMW3D (WholeBody)", userData=PoseBackend.RTMW3D.value)
+        self.pose_backend_combo.addItem("MediaPipe", userData=PoseBackend.MEDIAPIPE.value)
+        default_idx = self.pose_backend_combo.findData(default_pose_backend().value)
+        if default_idx >= 0:
+            self.pose_backend_combo.setCurrentIndex(default_idx)
+        self.pose_backend_combo.setToolTip(
+            "Select 3D pose extractor: RTMW3D (133-keypoint whole-body default) or MediaPipe fallback"
+        )
+        self.pose_backend_combo.currentIndexChanged.connect(
+            lambda: self.pose_backend_changed.emit(str(self.pose_backend_combo.currentData()))
+        )
+        backend_row.addWidget(self.pose_backend_combo, 1)
+        track_grid.addLayout(backend_row, 2, 0, 1, 2)
+
         track_grid.setColumnStretch(0, 1)
         sum_layout.addLayout(track_grid)
 
@@ -1470,6 +1632,31 @@ class StudioView(QWidget):
         self.export_bvh_btn.setEnabled(has_motion)
         self.open_blender_btn.setEnabled(has_motion)
 
+    def load_exmr_clip(
+        self,
+        clip: ExMRClip,
+        *,
+        video_path: Path | None,
+        auto_play: bool = True,
+    ) -> None:
+        """Load an offline ExMR clip directly into synced 2D video/overlay and 3D playback."""
+        self._fps = max(1.0, float(clip.fps))
+        source_label = (
+            f"ExMR: {clip.sequence.source_name} + {video_path.name}"
+            if video_path is not None
+            else f"ExMR 3D-Only: {clip.sequence.source_name} ({clip.sequence.num_frames} frames)"
+        )
+        self.video_canvas.set_exmr_data(
+            video_path=video_path,
+            joints_2d=clip.joints_2d,
+            bbx_xyxy=clip.bbx_xyxy,
+            source_label=source_label,
+        )
+        self.video_canvas.set_overlay_enabled(self.overlay_toggle_btn.isChecked())
+        self.viewer_3d.load_sequence(clip.sequence, auto_play=auto_play)
+        self.export_bvh_btn.setEnabled(False)
+        self.open_blender_btn.setEnabled(False)
+
     def reset_studio(self) -> None:
         self.viewer_3d.reset_pose()
         self.video_canvas.clear()
@@ -1518,6 +1705,8 @@ class MainWindow(FluentWindow):
         self.bvh_exports_dir = self.workspace_root / "exports" / "bvh"
 
         self._studio_video_path: Path | None = None
+        self._current_exmr_clip: ExMRClip | None = None
+        self._last_exmr_dir: Path | None = None
         self._current_landmarks_3d: list[list[tuple[float, float, float]]] = []
         self._current_dance_label: str = "dance"
         self._current_fps: float = 30.0
@@ -2316,6 +2505,18 @@ class MainWindow(FluentWindow):
         form.addWidget(self.settings_character_edit, 3, 1)
         form.addWidget(char_browse, 3, 2)
 
+        self.settings_pose_backend_combo = ComboBox(tools_card)
+        self.settings_pose_backend_combo.addItem("RTMW3D (WholeBody)", userData=PoseBackend.RTMW3D.value)
+        self.settings_pose_backend_combo.addItem("MediaPipe", userData=PoseBackend.MEDIAPIPE.value)
+        settings_backend_idx = self.settings_pose_backend_combo.findData(self._selected_pose_backend())
+        if settings_backend_idx >= 0:
+            self.settings_pose_backend_combo.setCurrentIndex(settings_backend_idx)
+        self.settings_pose_backend_combo.currentIndexChanged.connect(
+            lambda: self._on_pose_backend_changed(str(self.settings_pose_backend_combo.currentData()))
+        )
+        form.addWidget(_body_label("Pose Extraction Engine", tools_card), 4, 0)
+        form.addWidget(self.settings_pose_backend_combo, 4, 1, 1, 2)
+
         tools_card.body_layout.addLayout(form)
 
         actions = QHBoxLayout()
@@ -2388,7 +2589,9 @@ class MainWindow(FluentWindow):
         sw = self.studio_workspace
         sw.import_video_clicked.connect(self._on_studio_import_video)
         sw.load_csv_clicked.connect(self._on_studio_load_csv)
+        sw.import_exmr_clicked.connect(self._on_studio_import_exmr)
         sw.detect_dancers_clicked.connect(self._on_studio_detect_dancers)
+        sw.pose_backend_changed.connect(self._on_pose_backend_changed)
         sw.run_analysis_clicked.connect(self._on_studio_run_analysis)
         sw.cancel_analysis_clicked.connect(self._on_studio_cancel_analysis)
         sw.load_demo_clicked.connect(self._on_studio_load_demo)
@@ -2407,6 +2610,7 @@ class MainWindow(FluentWindow):
             return
         path = Path(file_path)
         self._studio_video_path = path
+        self._current_exmr_clip = None
         self._last_bvh_path = None
         self._current_landmarks_3d = []
         self.studio_workspace.viewer_3d.reset_pose()
@@ -2435,6 +2639,7 @@ class MainWindow(FluentWindow):
         track_id_val = int(sw.track_id_spin.value())
         cfg = ExtractionConfig(
             pose_model_path=self._pose_task_path(),
+            pose_backend=self._selected_pose_backend(),
             tracking_mode=TrackingMode.MULTI_DANCER,
             target_track_id=track_id_val if track_id_val > 0 else None,
             crop_padding_ratio=0.15,
@@ -2496,6 +2701,7 @@ class MainWindow(FluentWindow):
 
         ext_cfg = ExtractionConfig(
             pose_model_path=self._pose_task_path(),
+            pose_backend=self._selected_pose_backend(),
             target_track_id=target_id,
             crop_padding_ratio=0.15,
             tracking_mode=mode,
@@ -2527,6 +2733,7 @@ class MainWindow(FluentWindow):
         sw.run_analysis_btn.setEnabled(False)
         sw.import_btn.setEnabled(False)
         sw.load_csv_btn.setEnabled(False)
+        sw.import_exmr_btn.setEnabled(False)
         self.ds_load_csv_3d_btn.setEnabled(False)
         sw.cancel_btn.setEnabled(True)
         sw.progress_bar.setValue(0)
@@ -2543,6 +2750,7 @@ class MainWindow(FluentWindow):
         self.studio_workspace.progress_label.setText(message)
 
     def _on_studio_analysis_finished(self, result: StudioAnalysisResult) -> None:
+        self._current_exmr_clip = None
         self._current_landmarks_3d = sanitize_finite_landmarks(result.landmarks_world_3d)
         self._current_fps = float(result.fps)
         self._last_bvh_path = None
@@ -2607,6 +2815,7 @@ class MainWindow(FluentWindow):
         sw.run_analysis_btn.setEnabled(self._studio_video_path is not None)
         sw.import_btn.setEnabled(True)
         sw.load_csv_btn.setEnabled(True)
+        sw.import_exmr_btn.setEnabled(True)
         self.ds_load_csv_3d_btn.setEnabled(True)
         sw.cancel_btn.setEnabled(False)
 
@@ -2650,6 +2859,7 @@ class MainWindow(FluentWindow):
         self._last_bvh_path = None
         sw.load_csv_btn.setEnabled(False)
         sw.import_btn.setEnabled(False)
+        sw.import_exmr_btn.setEnabled(False)
         sw.run_analysis_btn.setEnabled(False)
         self.ds_load_csv_3d_btn.setEnabled(False)
         sw.cancel_btn.setEnabled(True)
@@ -2659,6 +2869,7 @@ class MainWindow(FluentWindow):
     def _on_csv_load_finished(self, result: CSVReplayResult) -> None:
         loaded = result.loaded_csv
         self._studio_video_path = None
+        self._current_exmr_clip = None
         self._current_landmarks_3d = sanitize_finite_landmarks(loaded.landmarks_world)
         self._current_fps = float(loaded.fps)
         self._last_bvh_path = None
@@ -2720,9 +2931,89 @@ class MainWindow(FluentWindow):
         sw = self.studio_workspace
         sw.load_csv_btn.setEnabled(True)
         sw.import_btn.setEnabled(True)
+        sw.import_exmr_btn.setEnabled(True)
         sw.run_analysis_btn.setEnabled(self._studio_video_path is not None)
         self.ds_load_csv_3d_btn.setEnabled(True)
         sw.cancel_btn.setEnabled(False)
+
+    def _on_studio_import_exmr(self) -> None:
+        if (self._studio_worker is not None and self._studio_worker.isRunning()) or (
+            self._csv_load_worker is not None and self._csv_load_worker.isRunning()
+        ):
+            return
+
+        downloads_dir = Path.home() / "Downloads"
+        start_dir = self._last_exmr_dir or (downloads_dir if downloads_dir.is_dir() else self.workspace_root)
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import ExMR Motion (.npz)",
+            str(start_dir),
+            "ExMR Results (results.npz *.npz);;NumPy Archives (*.npz);;All Files (*)",
+        )
+        if not file_path:
+            return
+        self.load_exmr_file(Path(file_path), auto_play=True)
+
+    def load_exmr_file(
+        self,
+        npz_path: Path | str,
+        *,
+        auto_play: bool = True,
+    ) -> ExMRClip | None:
+        """Load an offline ExMR `.npz` clip into synced 2D video/overlay + 3D rig playback."""
+        path = Path(npz_path)
+        self._last_exmr_dir = path.parent
+        try:
+            clip = load_exmr_npz(path)
+        except Exception as exc:
+            self.log(f"ExMR import failed for '{path.name}': {exc}", "ERROR")
+            self._notify("ExMR Import Error", str(exc), "error")
+            return None
+
+        paired_video = find_paired_exmr_video(path)
+        self._studio_video_path = None
+        self._current_exmr_clip = clip
+        self._current_landmarks_3d = []
+        self._current_dance_label = clip.sequence.dance_label
+        self._current_fps = float(clip.fps)
+        self._last_bvh_path = None
+
+        self.switch_section(0)
+        sw = self.studio_workspace
+        sw.video_badge.set_status(
+            f"ExMR + {paired_video.name}" if paired_video is not None else f"ExMR: {path.name}",
+            variant="accent",
+        )
+        sw.detect_dancers_btn.setEnabled(False)
+        sw.reset_detected_dancers()
+        sw.run_analysis_btn.setEnabled(False)
+        sw.load_exmr_clip(clip, video_path=paired_video, auto_play=auto_play)
+
+        mode_tag = "2D+3D Sync" if paired_video is not None else "3D Only"
+        sw.set_classification_summary(
+            label_text="ExMR SMPL-X",
+            badge_variant="accent",
+            confidence_text=f"{clip.sequence.num_frames} frames",
+            class_probabilities={c: 0.0 for c in self._dance_classes},
+            movement_tags=("ExMR Offline", f"{clip.fps:.0f} FPS", mode_tag),
+            label_names=self._label_names,
+        )
+        sw.progress_bar.setValue(100)
+        if paired_video is not None:
+            status_msg = (
+                f"Loaded ExMR {path.name} ({clip.sequence.num_frames} frames @ {clip.fps:.1f} FPS) "
+                f"synced with {paired_video.name}"
+            )
+        else:
+            status_msg = (
+                f"Loaded ExMR {path.name} ({clip.sequence.num_frames} frames @ {clip.fps:.1f} FPS) "
+                "in 3D-only mode (no paired .mp4 found)"
+            )
+        sw.progress_label.setText(status_msg)
+        self.pipeline_stepper.set_active_stage(3)
+        self.log(status_msg, "SUCCESS")
+        self._notify("ExMR Loaded", paired_video.name if paired_video else path.name, "success")
+        return clip
 
     def _on_studio_load_demo(self, style: str) -> None:
         kin = SkeletonKinematics()
@@ -2734,6 +3025,7 @@ class MainWindow(FluentWindow):
         ]
 
         self._studio_video_path = None
+        self._current_exmr_clip = None
         self._current_landmarks_3d = sanitize_finite_landmarks(landmarks)
         self._current_dance_label = style
         self._current_fps = 30.0
@@ -2768,6 +3060,7 @@ class MainWindow(FluentWindow):
 
     def _on_studio_reset(self) -> None:
         self._studio_video_path = None
+        self._current_exmr_clip = None
         self._current_landmarks_3d = []
         self._current_dance_label = "dance"
         self._last_bvh_path = None
@@ -2977,6 +3270,7 @@ class MainWindow(FluentWindow):
         target_id = track_id_val if (mode == TrackingMode.MULTI_DANCER.value and track_id_val > 0) else None
         return ExtractionConfig(
             pose_model_path=self._pose_task_path(),
+            pose_backend=self._selected_pose_backend(),
             target_track_id=target_id,
             crop_padding_ratio=0.15,
             tracking_mode=mode,
@@ -3297,6 +3591,28 @@ class MainWindow(FluentWindow):
         raw = self.settings_pose_task_edit.text().strip()
         return Path(raw) if raw else (self.models_dir / "pose_landmarker_heavy.task")
 
+    def _selected_pose_backend(self) -> str:
+        if hasattr(self, "studio_workspace") and hasattr(self.studio_workspace, "pose_backend_combo"):
+            val = self.studio_workspace.pose_backend_combo.currentData()
+            if val:
+                return str(val)
+        return default_pose_backend().value
+
+    def _on_pose_backend_changed(self, backend: str) -> None:
+        key = str(backend).strip().lower() or default_pose_backend().value
+        combos = []
+        if hasattr(self, "studio_workspace") and hasattr(self.studio_workspace, "pose_backend_combo"):
+            combos.append(self.studio_workspace.pose_backend_combo)
+        if hasattr(self, "settings_pose_backend_combo"):
+            combos.append(self.settings_pose_backend_combo)
+        for combo in combos:
+            idx = combo.findData(key)
+            if idx >= 0 and combo.currentIndex() != idx:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+        self.refresh_status_badges()
+
     def _checkpoint_path(self) -> Path:
         raw = self.settings_lstm_ckpt_edit.text().strip()
         return Path(raw) if raw else (self.models_dir / "dance_lstm.pt")
@@ -3329,8 +3645,8 @@ class MainWindow(FluentWindow):
         self.refresh_status_badges()
         blender_exe = self._resolved_blender_executable()
         msg = (
-            f"pose={self._pose_task_path().name}, ckpt={self._checkpoint_path().name}, "
-            f"blender={'found' if blender_exe else 'not found'}"
+            f"engine={self._selected_pose_backend()}, pose={self._pose_task_path().name}, "
+            f"ckpt={self._checkpoint_path().name}, blender={'found' if blender_exe else 'not found'}"
         )
         self.log(f"Settings applied ({msg}).", "SUCCESS")
         self._notify("Settings Applied", msg, "success")
@@ -3553,7 +3869,10 @@ class MainWindow(FluentWindow):
         model_text, model_variant = detect_model_status(self.models_dir, self._checkpoint_path())
         self.model_badge.set_status(model_text, variant=model_variant)
 
-        pose_text, pose_variant = detect_pose_task_status(self._pose_task_path())
+        pose_text, pose_variant = detect_pose_task_status(
+            self._pose_task_path(),
+            self._selected_pose_backend(),
+        )
         self.pose_badge.set_status(pose_text, variant=pose_variant)
 
     def log(self, message: str, level: str = "INFO") -> None:
@@ -3563,10 +3882,14 @@ class MainWindow(FluentWindow):
     def _emit_startup_logs(self) -> None:
         device_text, _ = detect_compute_device()
         model_text, _ = detect_model_status(self.models_dir, self._checkpoint_path())
+        pose_text, _ = detect_pose_task_status(self._pose_task_path(), self._selected_pose_backend())
         is_3d = self.studio_workspace.viewer_3d.is_3d_ready()
         self.log(f"{APP_NAME} Moroccan Dark Studio UI initialized.", "SUCCESS")
         self.log(f"Workspace root: {self.workspace_root}", "INFO")
-        self.log(f"Compute runtime: {device_text} | Model: {model_text} | Quick3D ready: {is_3d}", "INFO")
+        self.log(
+            f"Compute runtime: {device_text} | Pose: {pose_text} | Model: {model_text} | Quick3D ready: {is_3d}",
+            "INFO",
+        )
 
     def _sync_titlebar_insets(self) -> None:
         """Keep titleBar and top-right window controls inset and unclipped in normal and maximized states."""

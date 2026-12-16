@@ -1,10 +1,11 @@
-"""YOLO person tracking, target dancer cropping, and MediaPipe 3D pose extraction."""
+"""YOLO person tracking, target dancer cropping, and 3D pose extraction (RTMW3D / MediaPipe)."""
 
 from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
 from enum import Enum
+import importlib.util
 import math
 import os
 from pathlib import Path
@@ -77,10 +78,373 @@ SUPPORTED_VIDEO_EXTENSIONS: tuple[str, ...] = (
 DEFAULT_POSE_MODEL_PATH: Path = Path("models/pose_landmarker_heavy.task")
 DEFAULT_EXTRACTED_CSV_DIR: Path = Path("data/extracted_csv")
 
+_RTMW3D_INPUT_SIZE: tuple[int, int] = (288, 384)
+_RTMW3D_BBOX_PADDING: float = 1.25
+_RTMW3D_TORSO_METERS: float = 0.52
+_RTMW3D_STANDING_HEIGHT_METERS: float = 1.70
+_RTMW3D_LOW_CONF_THRESHOLD: float = 0.35
+_RTMW3D_LOW_VIS_CAP: float = 0.20
+_RTMW3D_OOB_VIS_CAP: float = 0.10
+
+# COCO-WholeBody 133 keypoint index -> MediaPipe 33 PoseLandmark index.
+COCO133_TO_MEDIAPIPE33: dict[int, int] = {
+    # Body (0..16)
+    0: 0,    # nose
+    1: 2,    # left_eye
+    2: 5,    # right_eye
+    3: 7,    # left_ear
+    4: 8,    # right_ear
+    5: 11,   # left_shoulder
+    6: 12,   # right_shoulder
+    7: 13,   # left_elbow
+    8: 14,   # right_elbow
+    9: 15,   # left_wrist
+    10: 16,  # right_wrist
+    11: 23,  # left_hip
+    12: 24,  # right_hip
+    13: 25,  # left_knee
+    14: 26,  # right_knee
+    15: 27,  # left_ankle
+    16: 28,  # right_ankle
+    # Feet (17..22)
+    19: 29,  # left_heel
+    22: 30,  # right_heel
+    17: 31,  # left_foot_index
+    20: 32,  # right_foot_index
+    # Hands (91..132)
+    108: 17,  # left_pinky
+    129: 18,  # right_pinky
+    96: 19,   # left_index
+    117: 20,  # right_index
+    93: 21,   # left_thumb
+    114: 22,  # right_thumb
+}
+
 _LM_LEFT_SHOULDER = 11
 _LM_RIGHT_SHOULDER = 12
 _LM_LEFT_HIP = 23
 _LM_RIGHT_HIP = 24
+
+
+class PoseBackend(str, Enum):
+    """Supported local 3D pose estimation backends."""
+
+    RTMW3D = "rtmw3d"
+    MEDIAPIPE = "mediapipe"
+
+
+def is_rtmlib_available() -> bool:
+    """Return True when `rtmlib` is importable in the active Python environment."""
+    try:
+        return importlib.util.find_spec("rtmlib") is not None
+    except Exception:
+        return False
+
+
+def default_pose_backend() -> PoseBackend:
+    """Return the preferred default pose backend (`rtmw3d` when `rtmlib` is installed)."""
+    return PoseBackend.RTMW3D if is_rtmlib_available() else PoseBackend.MEDIAPIPE
+
+
+def _clamp_bbox_xyxy(
+    bbox_xyxy: Sequence[float],
+    frame_width: int,
+    frame_height: int,
+) -> tuple[float, float, float, float] | None:
+    """Clamp an xyxy bounding box to valid frame bounds with non-zero area."""
+    if frame_width <= 1 or frame_height <= 1 or len(bbox_xyxy) < 4:
+        return None
+    fw = float(frame_width)
+    fh = float(frame_height)
+    x1 = max(0.0, min(fw - 2.0, float(bbox_xyxy[0])))
+    y1 = max(0.0, min(fh - 2.0, float(bbox_xyxy[1])))
+    x2 = max(x1 + 2.0, min(fw, float(bbox_xyxy[2])))
+    y2 = max(y1 + 2.0, min(fh, float(bbox_xyxy[3])))
+    if not (math.isfinite(x1) and math.isfinite(y1) and math.isfinite(x2) and math.isfinite(y2)):
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _compute_rtmw3d_bbox_meters_per_crop_px(
+    bbox_xyxy: Sequence[float] | None,
+    model_input_size: tuple[int, int] = _RTMW3D_INPUT_SIZE,
+) -> float:
+    """Estimate fallback meters-per-crop-pixel scale from bbox height in RTMPose3d crop space."""
+    model_w = max(1.0, float(model_input_size[0]))
+    model_h = max(1.0, float(model_input_size[1]))
+    default_crop_h = model_h / _RTMW3D_BBOX_PADDING
+
+    if bbox_xyxy is None or len(bbox_xyxy) < 4:
+        return _RTMW3D_STANDING_HEIGHT_METERS / default_crop_h
+
+    bw = max(1.0, float(bbox_xyxy[2]) - float(bbox_xyxy[0]))
+    bh = max(1.0, float(bbox_xyxy[3]) - float(bbox_xyxy[1]))
+    if not (math.isfinite(bw) and math.isfinite(bh)):
+        return _RTMW3D_STANDING_HEIGHT_METERS / default_crop_h
+
+    # Replicate RTMPose3d's bbox_xyxy2cs(padding=1.25) + top_down_affine aspect-ratio fix.
+    aspect_ratio = model_w / model_h
+    scale_w = bw * _RTMW3D_BBOX_PADDING
+    scale_h = bh * _RTMW3D_BBOX_PADDING
+    if scale_w > scale_h * aspect_ratio:
+        scale_h = scale_w / aspect_ratio
+    else:
+        scale_w = scale_h * aspect_ratio
+
+    bbox_h_crop_px = bh * (model_h / max(1.0, scale_h))
+    return _RTMW3D_STANDING_HEIGHT_METERS / max(24.0, bbox_h_crop_px)
+
+
+def convert_rtmw3d_to_mediapipe_33(
+    keypoints_3d: Any,
+    scores: Any,
+    keypoints_2d: Any,
+    frame_width: int,
+    frame_height: int,
+    bbox_xyxy: Sequence[float] | None = None,
+    model_input_size: tuple[int, int] = _RTMW3D_INPUT_SIZE,
+) -> tuple[list[tuple[float, float, float, float, float, float, float]], bool]:
+    """Convert one RTMW3D 133-keypoint prediction into 33 MediaPipe-compatible landmarks.
+
+    Returns `(landmarks_33, detected)` where each landmark tuple is
+    `(x_norm, y_norm, z_val, world_x, world_y, world_z, visibility)` matching `CSV_COLUMNS`.
+    """
+    k3d = keypoints_3d[0] if getattr(keypoints_3d, "ndim", 2) == 3 else keypoints_3d
+    sc = scores[0] if getattr(scores, "ndim", 1) == 2 else scores
+    k2d = keypoints_2d[0] if getattr(keypoints_2d, "ndim", 2) == 3 else keypoints_2d
+
+    num_kpts = min(len(k3d), len(sc), len(k2d))
+    if num_kpts < 17:
+        return [], False
+
+    safe_w = max(1.0, float(frame_width))
+    safe_h = max(1.0, float(frame_height))
+    model_w = max(1.0, float(model_input_size[0]))
+    model_h = max(1.0, float(model_input_size[1]))
+
+    def _valid_kpt(idx: int, min_score: float = 0.0) -> bool:
+        if idx >= num_kpts:
+            return False
+        s = float(sc[idx])
+        if not math.isfinite(s) or s <= min_score:
+            return False
+        u = float(k3d[idx][0])
+        v = float(k3d[idx][1])
+        z = float(k3d[idx][2])
+        px = float(k2d[idx][0])
+        py = float(k2d[idx][1])
+        return all(math.isfinite(val) for val in (u, v, z, px, py))
+
+    # Determine whether a real dancer pose is present in the prediction.
+    confident_body = 0
+    finite_body = 0
+    for coco_idx in range(17):
+        if _valid_kpt(coco_idx, min_score=0.20):
+            finite_body += 1
+            s = float(sc[coco_idx])
+            px = float(k2d[coco_idx][0])
+            py = float(k2d[coco_idx][1])
+            if s >= _RTMW3D_LOW_CONF_THRESHOLD and 0.0 <= px <= safe_w and 0.0 <= py <= safe_h:
+                confident_body += 1
+
+    confident_torso = sum(1 for idx in (5, 6, 11, 12) if _valid_kpt(idx, min_score=0.25))
+    if confident_body < 4 and not (confident_torso >= 2 and finite_body >= 3):
+        return [], False
+
+    # 1. Root origin at hip midpoint in affine crop pixels (u, v) and depth (z in meters).
+    lh_hi = _valid_kpt(11, min_score=0.20)
+    rh_hi = _valid_kpt(12, min_score=0.20)
+    lh_any = _valid_kpt(11, min_score=0.0)
+    rh_any = _valid_kpt(12, min_score=0.0)
+
+    hip_confident = False
+    if lh_hi and rh_hi:
+        hip_u = 0.5 * (float(k3d[11][0]) + float(k3d[12][0]))
+        hip_v = 0.5 * (float(k3d[11][1]) + float(k3d[12][1]))
+        hip_z = 0.5 * (float(k3d[11][2]) + float(k3d[12][2]))
+        hip_confident = True
+    elif lh_any and rh_any:
+        hip_u = 0.5 * (float(k3d[11][0]) + float(k3d[12][0]))
+        hip_v = 0.5 * (float(k3d[11][1]) + float(k3d[12][1]))
+        hip_z = 0.5 * (float(k3d[11][2]) + float(k3d[12][2]))
+        hip_confident = lh_hi or rh_hi
+    elif lh_any:
+        hip_u, hip_v, hip_z = float(k3d[11][0]), float(k3d[11][1]), float(k3d[11][2])
+        hip_confident = lh_hi
+    elif rh_any:
+        hip_u, hip_v, hip_z = float(k3d[12][0]), float(k3d[12][1]), float(k3d[12][2])
+        hip_confident = rh_hi
+    else:
+        hip_u, hip_v, hip_z = 0.5 * model_w, 0.5 * model_h, 0.0
+
+    # 2. Metric scale (meters per affine crop pixel): torso calibration (~0.52 m) + bbox fallback.
+    bbox_scale = _compute_rtmw3d_bbox_meters_per_crop_px(bbox_xyxy, model_input_size=model_input_size)
+    meters_per_crop_px = bbox_scale
+
+    ls_hi = _valid_kpt(5, min_score=0.20)
+    rs_hi = _valid_kpt(6, min_score=0.20)
+    ls_any = _valid_kpt(5, min_score=0.0)
+    rs_any = _valid_kpt(6, min_score=0.0)
+
+    sh_confident = False
+    sh_u = sh_v = sh_z = 0.0
+    if ls_hi and rs_hi:
+        sh_u = 0.5 * (float(k3d[5][0]) + float(k3d[6][0]))
+        sh_v = 0.5 * (float(k3d[5][1]) + float(k3d[6][1]))
+        sh_z = 0.5 * (float(k3d[5][2]) + float(k3d[6][2]))
+        sh_confident = True
+    elif ls_any and rs_any:
+        sh_u = 0.5 * (float(k3d[5][0]) + float(k3d[6][0]))
+        sh_v = 0.5 * (float(k3d[5][1]) + float(k3d[6][1]))
+        sh_z = 0.5 * (float(k3d[5][2]) + float(k3d[6][2]))
+        sh_confident = ls_hi or rs_hi
+    elif ls_hi:
+        sh_u, sh_v, sh_z = float(k3d[5][0]), float(k3d[5][1]), float(k3d[5][2])
+        sh_confident = True
+    elif rs_hi:
+        sh_u, sh_v, sh_z = float(k3d[6][0]), float(k3d[6][1]), float(k3d[6][2])
+        sh_confident = True
+
+    if hip_confident and sh_confident:
+        torso_px = math.hypot(sh_u - hip_u, sh_v - hip_v)
+        if torso_px >= 18.0:
+            dz_torso = abs(sh_z - hip_z) if (math.isfinite(sh_z) and math.isfinite(hip_z)) else 0.0
+            dz_clamped = min(dz_torso, 0.42)
+            eff_torso_2d_m = math.sqrt(
+                max(0.28 * 0.28, _RTMW3D_TORSO_METERS * _RTMW3D_TORSO_METERS - dz_clamped * dz_clamped)
+            )
+            calibrated = eff_torso_2d_m / torso_px
+            min_scale = max(0.0005, 0.25 * bbox_scale)
+            max_scale = min(0.03, 2.5 * bbox_scale)
+            meters_per_crop_px = max(min_scale, min(max_scale, calibrated))
+
+    # 3. Map COCO-WholeBody 133 landmarks -> MediaPipe 33 slots.
+    mapped: list[tuple[float, float, float, float, float, float, float]] = [
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) for _ in range(NUM_POSE_LANDMARKS)
+    ]
+
+    for coco_idx, mp_idx in COCO133_TO_MEDIAPIPE33.items():
+        if coco_idx >= num_kpts:
+            continue
+        raw_score = float(sc[coco_idx])
+        u = float(k3d[coco_idx][0])
+        v = float(k3d[coco_idx][1])
+        z_m = float(k3d[coco_idx][2])
+        x_px = float(k2d[coco_idx][0])
+        y_px = float(k2d[coco_idx][1])
+
+        if not all(math.isfinite(val) for val in (raw_score, u, v, z_m, x_px, y_px)) or raw_score <= 0.0:
+            mapped[mp_idx] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            continue
+
+        x_norm = x_px / safe_w
+        y_norm = y_px / safe_h
+        world_x = (u - hip_u) * meters_per_crop_px
+        world_y = (v - hip_v) * meters_per_crop_px
+        world_z = z_m - hip_z
+
+        in_bounds = (0.0 <= x_px <= safe_w) and (0.0 <= y_px <= safe_h)
+        vis = max(0.0, min(1.0, raw_score))
+        if not in_bounds:
+            vis = min(vis, _RTMW3D_OOB_VIS_CAP)
+        elif raw_score < _RTMW3D_LOW_CONF_THRESHOLD:
+            vis = min(vis, _RTMW3D_LOW_VIS_CAP)
+
+        mapped[mp_idx] = (x_norm, y_norm, world_z, world_x, world_y, world_z, vis)
+
+    # Fill unmapped facial detail indices (1, 3, 4, 6, 9, 10) from mapped head points with vis=0.0
+    # so downstream 99-feature LSTM inputs stay anatomically anchored to the head instead of (0,0,0).
+    def _blend_pts(
+        a: tuple[float, float, float, float, float, float, float],
+        b: tuple[float, float, float, float, float, float, float],
+        weight_b: float = 0.5,
+    ) -> tuple[float, float, float, float, float, float, float]:
+        wa = 1.0 - weight_b
+        return (
+            wa * a[0] + weight_b * b[0],
+            wa * a[1] + weight_b * b[1],
+            wa * a[2] + weight_b * b[2],
+            wa * a[3] + weight_b * b[3],
+            wa * a[4] + weight_b * b[4],
+            wa * a[5] + weight_b * b[5],
+            0.0,
+        )
+
+    nose = mapped[0]
+    head_anchor = (
+        nose
+        if nose[6] > 0.0
+        else (mapped[2] if mapped[2][6] > 0.0 else mapped[5])
+    )
+    l_eye = mapped[2] if mapped[2][6] > 0.0 else head_anchor
+    r_eye = mapped[5] if mapped[5][6] > 0.0 else head_anchor
+    l_ear = mapped[7] if mapped[7][6] > 0.0 else l_eye
+    r_ear = mapped[8] if mapped[8][6] > 0.0 else r_eye
+    if head_anchor[6] > 0.0:
+        mapped[1] = _blend_pts(head_anchor, l_eye, 0.6)
+        mapped[3] = _blend_pts(l_eye, l_ear, 0.35)
+        mapped[4] = _blend_pts(head_anchor, r_eye, 0.6)
+        mapped[6] = _blend_pts(r_eye, r_ear, 0.35)
+        sh_mid = _blend_pts(mapped[11], mapped[12], 0.5) if (mapped[11][6] > 0.0 and mapped[12][6] > 0.0) else head_anchor
+        mouth_center = _blend_pts(head_anchor, sh_mid, 0.18)
+        mapped[9] = _blend_pts(mouth_center, l_eye, 0.20)
+        mapped[10] = _blend_pts(mouth_center, r_eye, 0.20)
+
+    return mapped, True
+
+
+def _select_best_rtmw3d_person(
+    keypoints_2d_batch: Any,
+    scores_batch: Any,
+    frame_width: int,
+    frame_height: int,
+    prev_torso_center: tuple[float, float] | None = None,
+) -> tuple[int | None, tuple[float, float, float, float] | None]:
+    """Select the primary dancer index from a multi-person Wholebody3d prediction batch."""
+    if keypoints_2d_batch is None or len(keypoints_2d_batch) == 0:
+        return None, None
+
+    best_idx: int | None = None
+    best_bbox: tuple[float, float, float, float] | None = None
+    best_score = -math.inf
+
+    for idx in range(len(keypoints_2d_batch)):
+        k2d = keypoints_2d_batch[idx]
+        sc = scores_batch[idx]
+        xs: list[float] = []
+        ys: list[float] = []
+        body_scores: list[float] = []
+        limit = min(17, len(k2d), len(sc))
+        for k in range(limit):
+            s = float(sc[k])
+            px = float(k2d[k][0])
+            py = float(k2d[k][1])
+            if math.isfinite(s) and s >= 0.25 and math.isfinite(px) and math.isfinite(py):
+                xs.append(px)
+                ys.append(py)
+                body_scores.append(max(0.0, min(1.0, s)))
+        if len(xs) < 3:
+            continue
+
+        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+        mean_conf = sum(body_scores) / float(len(body_scores))
+        candidate = TrackedPerson(
+            track_id=idx,
+            bbox_xyxy=(int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))),
+            confidence=mean_conf,
+        )
+        score = _score_primary_dancer(candidate, frame_width=frame_width, frame_height=frame_height)
+        if prev_torso_center is not None:
+            cx = 0.5 * (x1 + x2)
+            cy = 0.5 * (y1 + y2)
+            diag = max(1.0, math.hypot(float(frame_width), float(frame_height)))
+            score -= 0.45 * (math.hypot(cx - prev_torso_center[0], cy - prev_torso_center[1]) / diag)
+        if best_idx is None or score > best_score:
+            best_score = score
+            best_idx = idx
+            best_bbox = (x1, y1, x2, y2)
+
+    return best_idx, best_bbox
 
 _TRACKED_BOX_CACHE_LOCK = threading.Lock()
 _TRACKED_BOX_CACHE: dict[Path, tuple[int | None, list[tuple[float, float, float, float] | None]]] = {}
@@ -433,9 +797,10 @@ class TrackedPerson:
 
 @dataclass(frozen=True)
 class ExtractionConfig:
-    """Configuration for YOLO tracking and MediaPipe PoseLandmarker extraction."""
+    """Configuration for YOLO tracking and 3D pose extraction (RTMW3D / MediaPipe)."""
 
     pose_model_path: Path = DEFAULT_POSE_MODEL_PATH
+    pose_backend: PoseBackend | str = field(default_factory=default_pose_backend)
     yolo_model_name: str = "yolo11n.pt"
     target_track_id: int | None = None
     crop_padding_ratio: float = 0.15
@@ -477,6 +842,7 @@ class ExtractionResult:
     warnings: list[str] = field(default_factory=list)
     cancelled: bool = False
     tracked_boxes_norm: list[tuple[float, float, float, float] | None] = field(default_factory=list)
+    pose_backend: str = PoseBackend.RTMW3D.value
 
 
 class ExtractionCancelledError(RuntimeError):
@@ -557,19 +923,35 @@ def map_crop_point_to_full_frame(
 
 
 class DancerTrackerExtractor:
-    """Extracts 33 MediaPipe 3D pose landmarks for a selected dancer across frames."""
+    """Extracts 33-landmark 3D poses for a selected dancer using RTMW3D or MediaPipe."""
 
     def __init__(self, config: ExtractionConfig) -> None:
         """Initialize extractor configuration without loading heavy models eagerly."""
         self.config = config
         self._yolo_model: Any = None
         self._pose_landmarker: Any = None
+        self._rtmpose3d: Any = None
+        self._wholebody3d: Any = None
+        self._rtmpose3d_input_size: tuple[int, int] = _RTMW3D_INPUT_SIZE
 
     def __enter__(self) -> DancerTrackerExtractor:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def _resolve_pose_backend(self) -> PoseBackend:
+        raw = self.config.pose_backend
+        if isinstance(raw, PoseBackend):
+            return raw
+        normalized = str(raw).strip().lower()
+        if normalized in ("", "auto"):
+            return default_pose_backend()
+        if normalized in (PoseBackend.RTMW3D.value, "rtmpose3d", "rtmlib", "wholebody3d"):
+            return PoseBackend.RTMW3D
+        if normalized in (PoseBackend.MEDIAPIPE.value, "mp", "pose_landmarker"):
+            return PoseBackend.MEDIAPIPE
+        raise ValueError(f"Unsupported pose backend: {raw!r}")
 
     def _resolve_tracking_mode(self) -> TrackingMode:
         raw_mode = self.config.tracking_mode
@@ -674,6 +1056,119 @@ class DancerTrackerExtractor:
         )
         landmarker = vision.PoseLandmarker.create_from_options(options)
         return mp, landmarker
+
+    def _get_rtmpose3d_model(self) -> Any:
+        """Instantiate direct top-down RTMPose3d (RTMW3D-x) without Wholebody3d's YOLOX detector."""
+        if self._rtmpose3d is not None:
+            return self._rtmpose3d
+
+        try:
+            from rtmlib import RTMPose3d, Wholebody3d  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "rtmlib is required for RTMW3D 133-keypoint 3D whole-body pose extraction."
+            ) from exc
+
+        balanced_cfg = Wholebody3d.MODE["balanced"]
+        pose_onnx = balanced_cfg["pose"]
+        raw_input_size = balanced_cfg.get("pose_input_size", _RTMW3D_INPUT_SIZE)
+        input_size = (int(raw_input_size[0]), int(raw_input_size[1]))
+        self._rtmpose3d_input_size = input_size
+        self._rtmpose3d = RTMPose3d(
+            onnx_model=pose_onnx,
+            model_input_size=input_size,
+            backend="onnxruntime",
+            device="cpu",
+            to_openpose=False,
+        )
+        return self._rtmpose3d
+
+    def _get_wholebody3d_model(self) -> Any:
+        """Lazily instantiate Wholebody3d as fallback for single-dancer mode without YOLO."""
+        if self._wholebody3d is not None:
+            return self._wholebody3d
+
+        try:
+            from rtmlib import Wholebody3d  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "rtmlib is required for Wholebody3d pose extraction."
+            ) from exc
+
+        balanced_cfg = Wholebody3d.MODE["balanced"]
+        raw_input_size = balanced_cfg.get("pose_input_size", _RTMW3D_INPUT_SIZE)
+        self._rtmpose3d_input_size = (int(raw_input_size[0]), int(raw_input_size[1]))
+        self._wholebody3d = Wholebody3d(
+            mode="balanced",
+            backend="onnxruntime",
+            device="cpu",
+            to_openpose=False,
+        )
+        return self._wholebody3d
+
+    def _detect_primary_person_bbox(
+        self,
+        frame_bgr: Any,
+        prev_torso_center: tuple[float, float] | None = None,
+    ) -> tuple[float, float, float, float] | None:
+        """Run stateless YOLO person detection to isolate the primary dancer in single-dancer mode."""
+        yolo_model = self._get_yolo_model(fresh_tracker=False)
+        predict_kwargs: dict[str, Any] = {
+            "classes": [0],
+            "conf": float(self.config.yolo_confidence),
+            "verbose": False,
+        }
+        device_str = str(self.config.device).strip()
+        if device_str and device_str.lower() != "auto":
+            predict_kwargs["device"] = device_str
+
+        results = yolo_model.predict(frame_bgr, **predict_kwargs)
+        if not results:
+            return None
+
+        boxes = getattr(results[0], "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return None
+
+        frame_height, frame_width = frame_bgr.shape[:2]
+        xyxy_list = boxes.xyxy.cpu().tolist()
+        conf_list = (
+            boxes.conf.cpu().tolist()
+            if getattr(boxes, "conf", None) is not None
+            else [1.0] * len(xyxy_list)
+        )
+
+        best_bbox: tuple[float, float, float, float] | None = None
+        best_score = -math.inf
+        frame_diag = max(1.0, math.hypot(float(frame_width), float(frame_height)))
+
+        for idx, coords in enumerate(xyxy_list):
+            clamped = _clamp_bbox_xyxy(coords, frame_width, frame_height)
+            if clamped is None:
+                continue
+            conf = float(conf_list[idx]) if idx < len(conf_list) else 0.0
+            person = TrackedPerson(
+                track_id=idx + 1,
+                bbox_xyxy=(
+                    int(round(clamped[0])),
+                    int(round(clamped[1])),
+                    int(round(clamped[2])),
+                    int(round(clamped[3])),
+                ),
+                confidence=conf,
+            )
+            score = _score_primary_dancer(person, frame_width=frame_width, frame_height=frame_height)
+            if prev_torso_center is not None:
+                cx = 0.5 * (clamped[0] + clamped[2])
+                cy = 0.5 * (clamped[1] + clamped[3])
+                score -= 0.35 * (
+                    math.hypot(cx - prev_torso_center[0], cy - prev_torso_center[1]) / frame_diag
+                )
+            if best_bbox is None or score > best_score:
+                best_score = score
+                best_bbox = clamped
+
+        return best_bbox
 
     @staticmethod
     def _select_best_pose_for_box(
@@ -848,6 +1343,38 @@ class DancerTrackerExtractor:
 
         return mapped_preview
 
+    @staticmethod
+    def _write_converted_frame_rows(
+        writer: Any,
+        frame_idx: int,
+        timestamp_ms: int,
+        dance_label: str,
+        landmarks_33: Sequence[tuple[float, float, float, float, float, float, float]],
+    ) -> list[tuple[float, float, float, float]]:
+        """Write 33 pre-mapped `(x, y, z, wx, wy, wz, vis)` landmarks to CSV and return 2D preview list."""
+        mapped_preview: list[tuple[float, float, float, float]] = []
+        for lm_id in range(NUM_POSE_LANDMARKS):
+            full_x, full_y, z_val, wx, wy, wz, visibility = landmarks_33[lm_id]
+            writer.writerow(
+                [
+                    frame_idx,
+                    timestamp_ms,
+                    dance_label,
+                    1,
+                    lm_id,
+                    POSE_LANDMARK_NAMES[lm_id],
+                    full_x,
+                    full_y,
+                    z_val,
+                    wx,
+                    wy,
+                    wz,
+                    visibility,
+                ]
+            )
+            mapped_preview.append((full_x, full_y, z_val, visibility))
+        return mapped_preview
+
     def detect_dancers_in_frame(
         self,
         video_path: Path,
@@ -932,20 +1459,55 @@ class DancerTrackerExtractor:
 
         mp: Any = None
         landmarker: Any = None
+        rtmpose_model: Any = None
+        wholebody_model: Any = None
+        use_yolo_for_single = False
+        active_backend = self._resolve_pose_backend()
 
         try:
-            mp, landmarker = self._create_pose_landmarker(
-                num_poses=3 if mode == TrackingMode.MULTI_DANCER else 1
-            )
-            self._pose_landmarker = landmarker
+            if active_backend == PoseBackend.RTMW3D:
+                try:
+                    rtmpose_model = self._get_rtmpose3d_model()
+                except Exception as exc:
+                    fallback_msg = (
+                        f"RTMW3D backend unavailable ({exc}); falling back to MediaPipe PoseLandmarker."
+                    )
+                    warnings.append(fallback_msg)
+                    self._emit_log(log_callback, fallback_msg)
+                    active_backend = PoseBackend.MEDIAPIPE
+
+            if active_backend == PoseBackend.MEDIAPIPE:
+                mp, landmarker = self._create_pose_landmarker(
+                    num_poses=3 if mode == TrackingMode.MULTI_DANCER else 1
+                )
+                self._pose_landmarker = landmarker
+
             if mode == TrackingMode.MULTI_DANCER:
                 self._get_yolo_model(fresh_tracker=True)
+            elif active_backend == PoseBackend.RTMW3D:
+                # Single-dancer RTMW3D: prefer lightweight YOLO primary box with direct RTMPose3d;
+                # if YOLO is unavailable, fall back to Wholebody3d (or full-frame RTMPose3d).
+                try:
+                    self._get_yolo_model(fresh_tracker=False)
+                    use_yolo_for_single = True
+                except Exception:
+                    use_yolo_for_single = False
+                    try:
+                        wholebody_model = self._get_wholebody3d_model()
+                    except Exception as wb_exc:
+                        wb_msg = (
+                            f"Wholebody3d single-dancer detector unavailable ({wb_exc}); "
+                            "using full-frame RTMPose3d box."
+                        )
+                        warnings.append(wb_msg)
+                        self._emit_log(log_callback, wb_msg)
 
             self._emit_log(
                 log_callback,
                 (
                     f"Starting {mode.value} extraction for '{video_file.name}' "
-                    f"(label={resolved_label}, fps={fps:.2f}, target_id={selected_track_id})."
+                    f"(backend={active_backend.value}, label={resolved_label}, "
+                    f"fps={fps:.2f}, target_id={selected_track_id})."
                 ),
             )
 
@@ -1020,7 +1582,99 @@ class DancerTrackerExtractor:
                     else:
                         crop_bbox = (0, 0, frame_width, frame_height)
 
-                    if crop_bbox is not None:
+                    if active_backend == PoseBackend.RTMW3D:
+                        rtm_kpts_3d: Any = None
+                        rtm_scores: Any = None
+                        rtm_kpts_2d: Any = None
+                        rtm_bbox: tuple[float, float, float, float] | None = None
+
+                        if mode == TrackingMode.MULTI_DANCER:
+                            if target_person is not None:
+                                rtm_bbox = _clamp_bbox_xyxy(
+                                    target_person.bbox_xyxy,
+                                    frame_width=frame_width,
+                                    frame_height=frame_height,
+                                )
+                                if rtm_bbox is not None:
+                                    k3d, sc, _k_simcc, k2d = rtmpose_model(
+                                        frame_bgr,
+                                        bboxes=[list(rtm_bbox)],
+                                    )
+                                    if len(k3d) > 0:
+                                        rtm_kpts_3d, rtm_scores, rtm_kpts_2d = k3d[0], sc[0], k2d[0]
+                        else:
+                            if use_yolo_for_single:
+                                rtm_bbox = self._detect_primary_person_bbox(
+                                    frame_bgr,
+                                    prev_torso_center=prev_torso_center,
+                                )
+                                if rtm_bbox is None:
+                                    rtm_bbox = _clamp_bbox_xyxy(
+                                        (0.0, 0.0, float(frame_width), float(frame_height)),
+                                        frame_width=frame_width,
+                                        frame_height=frame_height,
+                                    )
+                                if rtm_bbox is not None:
+                                    k3d, sc, _k_simcc, k2d = rtmpose_model(
+                                        frame_bgr,
+                                        bboxes=[list(rtm_bbox)],
+                                    )
+                                    if len(k3d) > 0:
+                                        rtm_kpts_3d, rtm_scores, rtm_kpts_2d = k3d[0], sc[0], k2d[0]
+                            elif wholebody_model is not None:
+                                k3d, sc, _k_simcc, k2d = wholebody_model(frame_bgr)
+                                best_idx, est_bbox = _select_best_rtmw3d_person(
+                                    k2d,
+                                    sc,
+                                    frame_width=frame_width,
+                                    frame_height=frame_height,
+                                    prev_torso_center=prev_torso_center,
+                                )
+                                if best_idx is not None:
+                                    rtm_kpts_3d = k3d[best_idx]
+                                    rtm_scores = sc[best_idx]
+                                    rtm_kpts_2d = k2d[best_idx]
+                                    rtm_bbox = est_bbox
+                            else:
+                                rtm_bbox = _clamp_bbox_xyxy(
+                                    (0.0, 0.0, float(frame_width), float(frame_height)),
+                                    frame_width=frame_width,
+                                    frame_height=frame_height,
+                                )
+                                if rtm_bbox is not None:
+                                    k3d, sc, _k_simcc, k2d = rtmpose_model(
+                                        frame_bgr,
+                                        bboxes=[list(rtm_bbox)],
+                                    )
+                                    if len(k3d) > 0:
+                                        rtm_kpts_3d, rtm_scores, rtm_kpts_2d = k3d[0], sc[0], k2d[0]
+
+                        if rtm_kpts_3d is not None and rtm_scores is not None and rtm_kpts_2d is not None:
+                            landmarks_33, pose_ok = convert_rtmw3d_to_mediapipe_33(
+                                keypoints_3d=rtm_kpts_3d,
+                                scores=rtm_scores,
+                                keypoints_2d=rtm_kpts_2d,
+                                frame_width=frame_width,
+                                frame_height=frame_height,
+                                bbox_xyxy=rtm_bbox,
+                                model_input_size=self._rtmpose3d_input_size,
+                            )
+                            if pose_ok and len(landmarks_33) >= NUM_POSE_LANDMARKS:
+                                mapped_preview = self._write_converted_frame_rows(
+                                    writer=writer,
+                                    frame_idx=frame_idx,
+                                    timestamp_ms=timestamp_ms,
+                                    dance_label=resolved_label,
+                                    landmarks_33=landmarks_33,
+                                )
+                                prev_torso_center = _pose_torso_center_px(
+                                    mapped_preview,
+                                    (0, 0, frame_width, frame_height),
+                                )
+                                missing_pose_streak = 0
+                                detected = True
+                                extracted_frames += 1
+                    elif crop_bbox is not None:
                         cx1, cy1, cx2, cy2 = crop_bbox
                         crop_bgr = frame_bgr[cy1:cy2, cx1:cx2]
                         if crop_bgr.size > 0:
@@ -1134,8 +1788,8 @@ class DancerTrackerExtractor:
                 self._emit_log(
                     log_callback,
                     (
-                        f"Finished '{video_file.name}': {extracted_frames}/{processed_frames} "
-                        f"frames detected -> {out_path}"
+                        f"Finished '{video_file.name}' ({active_backend.value}): "
+                        f"{extracted_frames}/{processed_frames} frames detected -> {out_path}"
                     ),
                 )
 
@@ -1150,6 +1804,7 @@ class DancerTrackerExtractor:
                 warnings=warnings,
                 cancelled=cancelled,
                 tracked_boxes_norm=tracked_boxes_norm if mode == TrackingMode.MULTI_DANCER else [],
+                pose_backend=active_backend.value,
             )
         except Exception:
             if tmp_path.exists():
@@ -1266,13 +1921,15 @@ class DancerTrackerExtractor:
         return results
 
     def close(self) -> None:
-        """Release underlying video, YOLO, and MediaPipe resources."""
+        """Release underlying video, YOLO, RTMW3D, and MediaPipe resources."""
         if self._pose_landmarker is not None:
             try:
                 self._pose_landmarker.close()
             except Exception:
                 pass
             self._pose_landmarker = None
+        self._rtmpose3d = None
+        self._wholebody3d = None
         self._yolo_model = None
 
 

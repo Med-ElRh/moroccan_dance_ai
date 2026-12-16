@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
+from typing import Any
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPen
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPaintEvent, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import DANCE_CLASSES
+from core.exmr_importer import ExMRClip, load_exmr_npz
 from core.skeleton_kinematics import (
     LEFT_ANKLE,
     LEFT_ELBOW,
@@ -46,6 +49,187 @@ SAMPLE_PRESETS: tuple[tuple[str, str], ...] = (
 )
 
 LEFT_LANDMARKS = frozenset({1, 2, 3, 7, 9, LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST, 17, 19, 21, LEFT_HIP, LEFT_KNEE, LEFT_ANKLE, 29, 31})
+
+# SMPL-X 22-joint body connections (indices 0..21)
+SMPLX_LEFT_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 1), (1, 4), (4, 7), (7, 10),
+    (9, 13), (13, 16), (16, 18), (18, 20),
+)
+SMPLX_RIGHT_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 2), (2, 5), (5, 8), (8, 11),
+    (9, 14), (14, 17), (17, 19), (19, 21),
+)
+SMPLX_SPINE_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 3), (3, 6), (6, 9), (9, 12), (12, 15),
+)
+SMPLX_BODY_EDGES: tuple[tuple[int, int], ...] = (
+    *SMPLX_LEFT_EDGES,
+    *SMPLX_RIGHT_EDGES,
+    *SMPLX_SPINE_EDGES,
+)
+SMPLX_LEFT_EDGE_SET: frozenset[tuple[int, int]] = frozenset(SMPLX_LEFT_EDGES)
+SMPLX_RIGHT_EDGE_SET: frozenset[tuple[int, int]] = frozenset(SMPLX_RIGHT_EDGES)
+SMPLX_HAND_INDEX_START: int = 25
+SMPLX_HAND_INDEX_END: int = 55  # exclusive -> indices 25..54
+
+
+def find_paired_exmr_video(npz_path: Path | str) -> Path | None:
+    """Auto-detect a paired `.mp4` video in `npz_path.parent` (`*_30fps.mp4` preferred)."""
+    parent = Path(npz_path).parent
+    if not parent.is_dir():
+        return None
+    preferred = sorted(
+        (p for p in parent.glob("*_30fps.mp4") if p.is_file()),
+        key=lambda p: p.name.lower(),
+    )
+    if preferred:
+        return preferred[0]
+    fallback = sorted(
+        (p for p in parent.glob("*.mp4") if p.is_file()),
+        key=lambda p: p.name.lower(),
+    )
+    return fallback[0] if fallback else None
+
+
+def draw_smplx_2d_overlay(
+    painter: QPainter,
+    target_rect: QRect | QRectF,
+    joints_2d_frame: Any,
+    src_size: tuple[int, int] | None,
+    bbx_xyxy: Any = None,
+    *,
+    show_bbox: bool = True,
+) -> None:
+    """Render SMPL-X 2D body limbs (`0..21`), hand points (`25..54`), and optional thin bbox."""
+    if joints_2d_frame is None:
+        return
+    num_joints = len(joints_2d_frame)
+    if num_joints < 22:
+        return
+
+    rect_f = QRectF(target_rect)
+    if rect_f.width() <= 2.0 or rect_f.height() <= 2.0:
+        return
+
+    if src_size is not None and src_size[0] > 0 and src_size[1] > 0:
+        ox = rect_f.x()
+        oy = rect_f.y()
+        sx = rect_f.width() / float(src_size[0])
+        sy = rect_f.height() / float(src_size[1])
+
+        def _map_pt(px: float, py: float) -> QPointF:
+            return QPointF(ox + px * sx, oy + py * sy)
+    else:
+        # 3D-only / no-video fallback: auto-fit finite body coordinates into target_rect
+        xs: list[float] = []
+        ys: list[float] = []
+        for idx in range(min(num_joints, 22)):
+            px = float(joints_2d_frame[idx][0])
+            py = float(joints_2d_frame[idx][1])
+            if math.isfinite(px) and math.isfinite(py):
+                xs.append(px)
+                ys.append(py)
+        if not xs:
+            return
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        span_x = max(1.0, max_x - min_x)
+        span_y = max(1.0, max_y - min_y)
+        pad_w = rect_f.width() * 0.80
+        pad_h = rect_f.height() * 0.80
+        scale = min(pad_w / span_x, pad_h / span_y)
+        cx_src = 0.5 * (min_x + max_x)
+        cy_src = 0.5 * (min_y + max_y)
+        cx_dst = rect_f.center().x()
+        cy_dst = rect_f.center().y()
+
+        def _map_pt(px: float, py: float) -> QPointF:
+            return QPointF(cx_dst + (px - cx_src) * scale, cy_dst + (py - cy_src) * scale)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    # Optional thin bounding box (Marrakech Terracotta)
+    if show_bbox and bbx_xyxy is not None and len(bbx_xyxy) >= 4:
+        bx1_raw, by1_raw, bx2_raw, by2_raw = (
+            float(bbx_xyxy[0]),
+            float(bbx_xyxy[1]),
+            float(bbx_xyxy[2]),
+            float(bbx_xyxy[3]),
+        )
+        if all(math.isfinite(v) for v in (bx1_raw, by1_raw, bx2_raw, by2_raw)):
+            p1 = _map_pt(bx1_raw, by1_raw)
+            p2 = _map_pt(bx2_raw, by2_raw)
+            bx1 = max(rect_f.left(), min(rect_f.right(), p1.x()))
+            by1 = max(rect_f.top(), min(rect_f.bottom(), p1.y()))
+            bx2 = max(rect_f.left(), min(rect_f.right(), p2.x()))
+            by2 = max(rect_f.top(), min(rect_f.bottom(), p2.y()))
+            if bx2 > bx1 + 2.0 and by2 > by1 + 2.0:
+                box_pen = QPen(QColor(200, 93, 59, 200), 1.0)
+                box_pen.setCosmetic(True)
+                painter.setPen(box_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(QRectF(bx1, by1, bx2 - bx1, by2 - by1))
+
+                tag = "ExMR"
+                tag_font = QFont(painter.font())
+                tag_font.setPixelSize(10)
+                tag_font.setBold(True)
+                painter.setFont(tag_font)
+                fm = painter.fontMetrics()
+                tag_w = float(fm.horizontalAdvance(tag) + 8)
+                tag_h = float(fm.height() + 2)
+                tag_x = max(rect_f.left(), min(bx1, rect_f.right() - tag_w))
+                tag_y = by1 - tag_h if (by1 - tag_h) >= rect_f.top() else (by1 + 1.0)
+                tag_rect = QRectF(tag_x, tag_y, tag_w, tag_h)
+                painter.fillRect(tag_rect, QColor(200, 93, 59, 210))
+                painter.setPen(QColor(Palette.TEXT_PRIMARY))
+                painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
+
+    # Pre-map body points 0..21
+    body_pts: list[QPointF | None] = []
+    for idx in range(22):
+        px = float(joints_2d_frame[idx][0])
+        py = float(joints_2d_frame[idx][1])
+        body_pts.append(_map_pt(px, py) if (math.isfinite(px) and math.isfinite(py)) else None)
+
+    # Draw SMPL-X limb connections (0..21)
+    left_pen = QPen(QColor(Palette.ACCENT), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    right_pen = QPen(QColor(Palette.SUCCESS), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    spine_pen = QPen(QColor(Palette.BRASS), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+
+    for a, b in SMPLX_BODY_EDGES:
+        pa = body_pts[a]
+        pb = body_pts[b]
+        if pa is None or pb is None:
+            continue
+        if (a, b) in SMPLX_LEFT_EDGE_SET:
+            painter.setPen(left_pen)
+        elif (a, b) in SMPLX_RIGHT_EDGE_SET:
+            painter.setPen(right_pen)
+        else:
+            painter.setPen(spine_pen)
+        painter.drawLine(pa, pb)
+
+    # Subtle hand keypoints (25..54)
+    hand_end = min(num_joints, SMPLX_HAND_INDEX_END)
+    if hand_end > SMPLX_HAND_INDEX_START:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(200, 164, 93, 185))
+        for idx in range(SMPLX_HAND_INDEX_START, hand_end):
+            px = float(joints_2d_frame[idx][0])
+            py = float(joints_2d_frame[idx][1])
+            if math.isfinite(px) and math.isfinite(py):
+                painter.drawEllipse(_map_pt(px, py), 1.6, 1.6)
+
+    # Body joint markers (0..21)
+    painter.setPen(QPen(QColor(Palette.BG_APP), 1.0))
+    painter.setBrush(QColor(Palette.TEXT_PRIMARY))
+    for pt in body_pts:
+        if pt is not None:
+            painter.drawEllipse(pt, 2.8, 2.8)
+
+    painter.restore()
 
 
 def _format_timecode(seconds: float) -> str:
@@ -72,6 +256,110 @@ class PosePreviewCanvas(QFrame):
         self._fps: float = 30.0
         self._video_path: Path | None = None
 
+        # ExMR paired video + SMPL-X 2D overlay state
+        self._cv2: Any = None
+        self._video_cap: Any = None
+        self._last_read_idx: int = -1
+        self._video_frame_count: int = 0
+        self._video_frame_size: tuple[int, int] = (0, 0)
+        self._cached_frame_idx: int = -1
+        self._cached_video_pixmap: QPixmap | None = None
+        self._exmr_joints_2d: Any = None
+        self._exmr_bbx_xyxy: Any = None
+        self._overlay_enabled: bool = True
+
+    def _get_cv2(self) -> Any:
+        if self._cv2 is None:
+            try:
+                import cv2  # type: ignore[import-not-found]
+            except ImportError:
+                return None
+            self._cv2 = cv2
+        return self._cv2
+
+    def release_capture(self) -> None:
+        if self._video_cap is not None:
+            try:
+                self._video_cap.release()
+            except Exception:
+                pass
+            self._video_cap = None
+            self._last_read_idx = -1
+
+    def set_overlay_enabled(self, enabled: bool) -> None:
+        self._overlay_enabled = bool(enabled)
+        self.update()
+
+    def set_exmr_data(
+        self,
+        video_path: Path | None,
+        joints_2d: Any,
+        bbx_xyxy: Any = None,
+        source_title: str = "",
+    ) -> None:
+        """Attach an ExMR clip's 2D joints/bbox and optional paired video for synced playback."""
+        self.release_capture()
+        self._landmarks = None
+        self._video_path = Path(video_path) if video_path is not None else None
+        self._video_frame_count = 0
+        self._video_frame_size = (0, 0)
+        self._cached_frame_idx = -1
+        self._cached_video_pixmap = None
+        self._exmr_joints_2d = joints_2d
+        self._exmr_bbx_xyxy = bbx_xyxy
+        self._frame_idx = 0
+        self._source_title = source_title or (self._video_path.name if self._video_path else "ExMR 3D-Only")
+        if self._video_path is not None:
+            self._load_video_frame(0)
+        self.update()
+
+    def _load_video_frame(self, frame_idx: int) -> None:
+        if self._video_path is None or not self._video_path.is_file():
+            return
+        cv2 = self._get_cv2()
+        if cv2 is None:
+            return
+        if self._video_cap is None:
+            cap = cv2.VideoCapture(str(self._video_path))
+            if not cap.isOpened():
+                cap.release()
+                return
+            self._video_cap = cap
+            self._last_read_idx = -1
+            self._video_frame_count = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+
+        read_idx = max(0, int(frame_idx))
+        if self._video_frame_count > 0:
+            read_idx = min(read_idx, self._video_frame_count - 1)
+        if read_idx == self._cached_frame_idx and self._cached_video_pixmap is not None:
+            return
+
+        delta = read_idx - self._last_read_idx
+        if delta == 1:
+            pass
+        elif 2 <= delta <= 4:
+            grab_ok = True
+            for _ in range(delta - 1):
+                if not self._video_cap.grab():
+                    grab_ok = False
+                    break
+            if not grab_ok:
+                self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, read_idx)
+        else:
+            self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, read_idx)
+
+        ok, frame_bgr = self._video_cap.read()
+        if not ok or frame_bgr is None:
+            self._last_read_idx = -2
+            return
+        self._last_read_idx = read_idx
+        src_h, src_w = frame_bgr.shape[:2]
+        self._video_frame_size = (int(src_w), int(src_h))
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        qimage = QImage(rgb.data, src_w, src_h, int(rgb.strides[0]), QImage.Format.Format_RGB888).copy()
+        self._cached_video_pixmap = QPixmap.fromImage(qimage)
+        self._cached_frame_idx = read_idx
+
     def set_frame_state(
         self,
         pose_frame: PoseFrame | None,
@@ -88,16 +376,32 @@ class PosePreviewCanvas(QFrame):
         self._fps = fps
         self._source_title = source_title
         self._dancer_label = dancer_label
+        if self._exmr_joints_2d is not None and self._video_path is not None:
+            self._load_video_frame(frame_idx)
         self.update()
 
     def set_video_path(self, path: Path | None) -> None:
         """Store selected raw video file path for preview metadata."""
+        self.release_capture()
+        self._exmr_joints_2d = None
+        self._exmr_bbx_xyxy = None
+        self._cached_frame_idx = -1
+        self._cached_video_pixmap = None
+        self._video_frame_size = (0, 0)
+        self._video_frame_count = 0
         self._video_path = path
         self.update()
 
     def clear_preview(self) -> None:
         """Reset canvas back to placeholder state."""
+        self.release_capture()
         self._landmarks = None
+        self._exmr_joints_2d = None
+        self._exmr_bbx_xyxy = None
+        self._cached_frame_idx = -1
+        self._cached_video_pixmap = None
+        self._video_frame_size = (0, 0)
+        self._video_frame_count = 0
         self._frame_idx = 0
         self._total_frames = 0
         self._source_title = "No Video Loaded"
@@ -147,13 +451,55 @@ class PosePreviewCanvas(QFrame):
         painter.setPen(QPen(QColor("#2A3142"), 1.5))
         painter.drawLine(int(stage.left() + 24), int(floor_y), int(stage.right() - 24), int(floor_y))
 
-        if self._landmarks:
+        if self._exmr_joints_2d is not None:
+            self._paint_exmr_stage(painter, stage)
+        elif self._landmarks:
             self._paint_skeleton(painter, stage)
         else:
             self._paint_placeholder(painter, stage)
 
         self._paint_hud(painter, stage)
         painter.end()
+
+    def _paint_exmr_stage(self, painter: QPainter, stage: QRectF) -> None:
+        joints_frame = (
+            self._exmr_joints_2d[self._frame_idx]
+            if 0 <= self._frame_idx < len(self._exmr_joints_2d)
+            else None
+        )
+        bbx_frame = (
+            self._exmr_bbx_xyxy[self._frame_idx]
+            if self._exmr_bbx_xyxy is not None and 0 <= self._frame_idx < len(self._exmr_bbx_xyxy)
+            else None
+        )
+        if self._cached_video_pixmap is not None and not self._cached_video_pixmap.isNull():
+            stage_rect = stage.toRect()
+            fitted = self._cached_video_pixmap.size().scaled(
+                stage_rect.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+            )
+            x = stage_rect.x() + (stage_rect.width() - fitted.width()) // 2
+            y = stage_rect.y() + (stage_rect.height() - fitted.height()) // 2
+            target_rect = QRect(x, y, fitted.width(), fitted.height())
+            painter.drawPixmap(target_rect, self._cached_video_pixmap)
+            if self._overlay_enabled and joints_frame is not None:
+                draw_smplx_2d_overlay(
+                    painter,
+                    target_rect,
+                    joints_frame,
+                    self._video_frame_size,
+                    bbx_frame,
+                    show_bbox=True,
+                )
+        elif self._overlay_enabled and joints_frame is not None:
+            draw_smplx_2d_overlay(
+                painter,
+                stage.adjusted(16.0, 28.0, -16.0, -16.0),
+                joints_frame,
+                None,
+                None,
+                show_bbox=False,
+            )
 
     def _paint_placeholder(self, painter: QPainter, stage: QRectF) -> None:
         painter.setPen(QColor(Palette.TEXT_PRIMARY))
@@ -266,7 +612,9 @@ class StudioWorkspace(QWidget):
         super().__init__(parent)
         self.kinematics = SkeletonKinematics()
         self._sequence: KinematicsSequence | None = None
+        self._exmr_clip: ExMRClip | None = None
         self._selected_video: Path | None = None
+        self._last_exmr_dir: Path | None = None
         self._analysis_step: int = 0
 
         self._analysis_timer = QTimer(self)
@@ -326,6 +674,31 @@ class StudioWorkspace(QWidget):
         self.load_video_btn.clicked.connect(self._on_load_video_clicked)
         controls.addWidget(self.load_video_btn)
 
+        self.import_exmr_btn = QPushButton("Import ExMR (.npz)", card)
+        self.import_exmr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.import_exmr_btn.setToolTip("Import offline ExMR results.npz into synced 2D/3D playback")
+        self.import_exmr_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {Palette.BG_SURFACE}; color: {Palette.TEXT_PRIMARY}; "
+            f"border: 1px solid {Palette.ACCENT}; border-radius: 6px; padding: 6px 12px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {Palette.CRIMSON_SOFT}; border-color: {Palette.ACCENT_HOVER}; }}"
+            f"QPushButton:pressed {{ background-color: {Palette.ACCENT_PRESSED}; }}"
+        )
+        self.import_exmr_btn.clicked.connect(self._on_import_exmr_clicked)
+        controls.addWidget(self.import_exmr_btn)
+
+        self.overlay_toggle_btn = QPushButton("Overlay", card)
+        self.overlay_toggle_btn.setCheckable(True)
+        self.overlay_toggle_btn.setChecked(True)
+        self.overlay_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.overlay_toggle_btn.setToolTip("Toggle 2D SMPL-X skeleton and bounding box overlay")
+        self.overlay_toggle_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {Palette.BG_SURFACE}; color: {Palette.TEXT_SECONDARY}; "
+            f"border: 1px solid {Palette.BORDER}; border-radius: 6px; padding: 6px 10px; }}"
+            f"QPushButton:checked {{ background-color: {Palette.CRIMSON_SOFT}; color: {Palette.TEXT_PRIMARY}; "
+            f"border-color: {Palette.ACCENT}; }}"
+        )
+        controls.addWidget(self.overlay_toggle_btn)
+
         self.sample_combo = QComboBox(card)
         for key, label in SAMPLE_PRESETS:
             self.sample_combo.addItem(label, key)
@@ -342,6 +715,7 @@ class StudioWorkspace(QWidget):
 
         # Aspect-preserved 2D pose preview stage
         self.pose_canvas = PosePreviewCanvas(card)
+        self.overlay_toggle_btn.toggled.connect(self.pose_canvas.set_overlay_enabled)
         card.body_layout.addWidget(self.pose_canvas, 1)
 
         # Transport & scrubber row
@@ -539,6 +913,8 @@ class StudioWorkspace(QWidget):
         self.play_btn.clicked.connect(self.viewer_3d.toggle_playback)
         self.step_back_btn.clicked.connect(lambda: self._step_relative(-1))
         self.step_fwd_btn.clicked.connect(lambda: self._step_relative(1))
+        self.timeline_slider.sliderPressed.connect(self.viewer_3d.begin_scrub)
+        self.timeline_slider.sliderReleased.connect(self.viewer_3d.end_scrub)
         self.timeline_slider.valueChanged.connect(self._on_slider_moved)
 
         self.viewer_3d.frame_changed.connect(self._on_viewer_frame_changed)
@@ -593,7 +969,9 @@ class StudioWorkspace(QWidget):
     ) -> None:
         """Load a synthetic 3D dance sample into both 2D pose preview and Live 3D viewport."""
         seq = self.kinematics.generate_sample_sequence(style_key, num_frames=120, fps=30.0)
+        self._exmr_clip = None
         self._sequence = seq
+        self.pose_canvas.set_video_path(self._selected_video)
 
         self.timeline_slider.blockSignals(True)
         self.timeline_slider.setMaximum(max(0, seq.num_frames - 1))
@@ -622,6 +1000,75 @@ class StudioWorkspace(QWidget):
             )
             self.stage_changed.emit(0)
 
+    def _on_import_exmr_clicked(self) -> None:
+        downloads = Path.home() / "Downloads"
+        start_dir = self._last_exmr_dir or (downloads if downloads.is_dir() else Path.cwd())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import ExMR Motion (.npz)",
+            str(start_dir),
+            "ExMR Results (results.npz *.npz);;NumPy Archives (*.npz);;All Files (*)",
+        )
+        if not file_path:
+            return
+        self.load_exmr_file(Path(file_path), auto_play=True)
+
+    def load_exmr_file(self, npz_path: Path | str, *, auto_play: bool = True) -> ExMRClip | None:
+        """Load an offline ExMR `.npz` clip into synced 2D video/overlay + 3D rig playback."""
+        path = Path(npz_path)
+        self._last_exmr_dir = path.parent
+        try:
+            clip = load_exmr_npz(path)
+        except Exception as exc:
+            self.log_message.emit(f"Failed to load ExMR .npz '{path.name}': {exc}", "ERROR")
+            return None
+
+        paired_video = find_paired_exmr_video(path)
+        self._exmr_clip = clip
+        self._sequence = clip.sequence
+        self._selected_video = paired_video
+
+        source_title = (
+            f"{paired_video.name} • {path.name}" if paired_video is not None else f"{path.name} (3D-only)"
+        )
+        self.pose_canvas.set_exmr_data(
+            video_path=paired_video,
+            joints_2d=clip.joints_2d,
+            bbx_xyxy=clip.bbx_xyxy,
+            source_title=source_title,
+        )
+        self.pose_canvas.set_overlay_enabled(self.overlay_toggle_btn.isChecked())
+
+        self.timeline_slider.blockSignals(True)
+        self.timeline_slider.setMaximum(max(0, clip.sequence.num_frames - 1))
+        self.timeline_slider.setValue(0)
+        self.timeline_slider.setEnabled(clip.sequence.num_frames > 1)
+        self.timeline_slider.blockSignals(False)
+
+        self.viewer_3d.load_sequence(clip.sequence, auto_play=auto_play)
+        if clip.sequence.frames:
+            self._on_viewer_frame_changed(0, clip.sequence.num_frames)
+
+        if self.video_card_badge is not None:
+            self.video_card_badge.set_status(
+                "ExMR 2D+3D" if paired_video is not None else "ExMR 3D-Only",
+                variant="accent",
+            )
+        self._update_prediction_ui(
+            dance_label="idle",
+            scores={},
+            tags=("ExMR SMPL-X", f"{clip.fps:.0f} FPS", "2D+3D Sync" if paired_video else "3D Only"),
+            subtitle=f"Loaded {path.name} ({clip.sequence.num_frames} frames @ {clip.fps:.1f} FPS)",
+        )
+        self.stage_changed.emit(3)
+        self.log_message.emit(
+            f"Loaded ExMR clip '{path.name}' ({clip.sequence.num_frames} frames, {clip.fps:.1f} FPS"
+            + (f", paired video: {paired_video.name}" if paired_video else ", 3D-only mode")
+            + ").",
+            "SUCCESS",
+        )
+        return clip
+
     def _on_load_video_clicked(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
             self,
@@ -631,6 +1078,7 @@ class StudioWorkspace(QWidget):
         )
         if not file_path:
             return
+        self._exmr_clip = None
         self._selected_video = Path(file_path)
         self.pose_canvas.set_video_path(self._selected_video)
         if self.video_card_badge is not None:
@@ -722,6 +1170,7 @@ class StudioWorkspace(QWidget):
         self.analyze_btn.setEnabled(True)
         self._selected_video = None
         self._sequence = None
+        self._exmr_clip = None
         self.pose_canvas.set_video_path(None)
         self.pose_canvas.clear_preview()
         if self.video_card_badge is not None:
